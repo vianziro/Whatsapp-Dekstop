@@ -243,14 +243,16 @@ func getLastDownloadIssue() string {
 }
 
 type AppSettings struct {
-	DownloadDir          string `json:"download_dir"`
-	NotifyOnDownload     bool   `json:"notify_on_download"`
-	NotificationsEnabled bool   `json:"notifications_enabled"`
-	Theme                string `json:"theme"` // "dark", "light", "system"
-	OrganizeByMonth      bool   `json:"organize_by_month"`
-	SpellCheckEnabled    bool   `json:"spell_check_enabled"`
-	SpellCheckLang       string `json:"spell_check_lang"`
-	BlurAvatars          bool   `json:"blur_avatars"`
+	DownloadDir           string `json:"download_dir"`
+	NotifyOnDownload      bool   `json:"notify_on_download"`
+	MuteNotificationSound bool   `json:"mute_notification_sound"`
+	HideNotificationText  bool   `json:"hide_notification_text"`
+	NotificationsEnabled  bool   `json:"notifications_enabled"`
+	Theme                 string `json:"theme"` // "dark", "light", "system"
+	OrganizeByMonth       bool   `json:"organize_by_month"`
+	SpellCheckEnabled     bool   `json:"spell_check_enabled"`
+	SpellCheckLang        string `json:"spell_check_lang"`
+	BlurAvatars           bool   `json:"blur_avatars"`
 	// IdleMemoryReload lets macOS reload the page while the window has been
 	// hidden for a while, so WebKit's WebContent process hands back the media
 	// it has decoded. Measured 2026-09-30: that process holds ~2 GB on a
@@ -343,7 +345,9 @@ func getNotificationsEnabled() bool {
 func setNotificationsEnabled(enabled bool) bool {
 	s := loadSettings()
 	s.NotificationsEnabled = enabled
-	_ = saveSettings(s)
+	if saveSettings(s) != nil {
+		return getNotificationsEnabled()
+	}
 	return s.NotificationsEnabled
 }
 

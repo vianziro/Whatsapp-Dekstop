@@ -26,12 +26,12 @@ Get the latest stable release for your operating system (updated automatically):
 | Platform | Recommended Installer | Portable / Archive | Requirements |
 | :--- | :--- | :--- | :--- |
 | **macOS** | [**Universal DMG**](https://github.com/vianziro/Whatsapp-Dekstop/releases/latest/download/WhatsApp-Desk-macOS-Universal.dmg) | [Universal ZIP](https://github.com/vianziro/Whatsapp-Dekstop/releases/latest/download/WhatsApp-Desk-macOS-Universal.zip) | macOS 12.0+ (Apple Silicon & Intel) |
-| **Windows 10 / 11** | [**Setup Wizard (.exe)**](https://github.com/vianziro/Whatsapp-Dekstop/releases/latest/download/WhatsApp-Desk-Windows-x64-Setup.exe) | [Portable EXE](https://github.com/vianziro/Whatsapp-Dekstop/releases/latest/download/WhatsAppDesk.exe) | Windows 10/11 x64 (WebView2 runtime) |
-| **Windows 11 on ARM** | [**Portable EXE (ARM64)**](https://github.com/vianziro/Whatsapp-Dekstop/releases/latest/download/WhatsAppDesk-arm64.exe) | [ARM64 ZIP](https://github.com/vianziro/Whatsapp-Dekstop/releases/latest/download/WhatsApp-Desk-Windows-arm64.zip) | Windows 11 ARM64 (WebView2 runtime); available from the first release that includes it |
+| **Windows 10 / 11** | [**Setup Wizard (.exe)**](https://github.com/vianziro/Whatsapp-Dekstop/releases/download/v1.6.6/WhatsApp-Desk-Windows-x64-Setup.exe) | [Portable EXE](https://github.com/vianziro/Whatsapp-Dekstop/releases/download/v1.6.6/WhatsAppDesk.exe) | Windows 10/11 x64 (WebView2 runtime) |
+| **Windows 11 on ARM** | [**Portable EXE (ARM64)**](https://github.com/vianziro/Whatsapp-Dekstop/releases/download/v1.6.7-rc.2/WhatsAppDesk-arm64.exe) | [ARM64 ZIP](https://github.com/vianziro/Whatsapp-Dekstop/releases/download/v1.6.7-rc.2/WhatsApp-Desk-Windows-arm64.zip) | Windows 11 ARM64 (WebView2 runtime); available from the first release that includes it |
 | **Linux (x64)** — via [v1.5.9.9](https://github.com/vianziro/Whatsapp-Dekstop/releases/tag/v1.5.9.9) | [**DEB (WebKitGTK 4.0, Ubuntu 22.04)**](https://github.com/vianziro/Whatsapp-Dekstop/releases/download/v1.5.9.9/WhatsApp-Desk-Linux-amd64.deb) · [**DEB (WebKitGTK 4.1, Ubuntu 24.04+)**](https://github.com/vianziro/Whatsapp-Dekstop/releases/download/v1.5.9.9/WhatsApp-Desk-Linux-amd64-webkit4.1.deb) | [tar.gz 4.0](https://github.com/vianziro/Whatsapp-Dekstop/releases/download/v1.5.9.9/WhatsApp-Desk-Linux-x64.tar.gz) · [tar.gz 4.1](https://github.com/vianziro/Whatsapp-Dekstop/releases/download/v1.5.9.9/WhatsApp-Desk-Linux-x64-webkit4.1.tar.gz) | GTK 3 & WebKitGTK 4.0 / 4.1 |
 
 > [!TIP]
-> Download links point automatically to the latest release assets. You can also view all past versions and architectures on the [Releases](https://github.com/vianziro/Whatsapp-Dekstop/releases) page.
+> Version 1.6.8 is macOS-only. Windows x64 links use 1.6.6 and Windows ARM64 links use the 1.6.7 RC 2 pre-release. You can also view all past versions and architectures on the [Releases](https://github.com/vianziro/Whatsapp-Dekstop/releases) page.
 >
 > **Linux note:** the 1.6.4 pipeline builds macOS and Windows only. Linux packages keep
 > riding with [v1.5.9.9](https://github.com/vianziro/Whatsapp-Dekstop/releases/tag/v1.5.9.9)
@@ -97,7 +97,7 @@ Get the latest stable release for your operating system (updated automatically):
 3. *First launch:* If macOS Gatekeeper alerts you, right-click the application and select **Open**.
 
 ### Windows 10 / 11 (x64)
-1. Download and run [**WhatsApp-Desk-Windows-x64-Setup.exe**](https://github.com/vianziro/Whatsapp-Dekstop/releases/latest/download/WhatsApp-Desk-Windows-x64-Setup.exe).
+1. Download and run [**WhatsApp-Desk-Windows-x64-Setup.exe**](https://github.com/vianziro/Whatsapp-Dekstop/releases/download/v1.6.6/WhatsApp-Desk-Windows-x64-Setup.exe).
 2. The setup wizard installs WhatsApp Desk per-user (no Administrator rights required) and adds Start Menu and desktop shortcuts.
 3. *SmartScreen Note:* Since community binaries are unsigned (no EV certificate), choose **More info** → **Run anyway**.
 
@@ -152,7 +152,7 @@ Related: [#63](https://github.com/vianziro/Whatsapp-Dekstop/issues/63),
 
 ### Verifying Release Integrity
 
-Every release ships with a signed [SHA256SUMS](https://github.com/vianziro/Whatsapp-Dekstop/releases/latest/download/SHA256SUMS) checksum list:
+The latest macOS release includes a [SHA256SUMS](https://github.com/vianziro/Whatsapp-Dekstop/releases/latest/download/SHA256SUMS) checksum list:
 
 ```bash
 # macOS

@@ -55,7 +55,7 @@ func getOnboardingScript() string {
 					'<span style="width:10px;height:10px;border-radius:50%;background:#00a884;flex:none;"></span>' +
 					'<h1 id="wa-onboarding-title" style="font-size:18px;line-height:1.3;font-weight:600;letter-spacing:-.15px;margin:0;">WhatsApp Desk __WA_APP_VERSION__ is ready</h1>' +
 					'</div>' +
-					'<p style="font-size:13px;line-height:1.55;color:' + muted + ';margin:0;max-width:58ch;">Log in or scan QR code as usual. This release adds a second WhatsApp account with fully isolated profiles and the quick-tool dock on the left edge, and hardens drag &amp; drop, document previews, and account switching.</p>';
+					'<p style="font-size:13px;line-height:1.55;color:' + muted + ';margin:0;max-width:58ch;">Press Cmd/Ctrl + Shift + P to find commands. On Mac, preview documents with Quick Look, search recent downloads and customize notification privacy in Settings.</p>';
 				panel.appendChild(intro);
 
 				// What's-new rows: the two headline features of this release,

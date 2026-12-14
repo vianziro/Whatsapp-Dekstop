@@ -24,7 +24,8 @@ func getInitScript(ua string) string {
 		clientArch = "x86"
 	}
 
-	script := `
+	script := `(function() {
+		if (window.top !== window) return;
 		// --- Safe storage -------------------------------------------------
 		// localStorage throws (SecurityError) instead of returning null when
 		// the engine denies storage: WebView2 does this in InPrivate mode and
@@ -99,6 +100,7 @@ func getInitScript(ua string) string {
 		// Go-side platform constant — more reliable than navigator.platform which is
 		// deprecated in Chrome 93+ and may return "" in newer WebView2 builds.
 		var __WA_GOOS = '` + runtime.GOOS + `';
+
 
 	try {
 		// UserAgent and platform override to Google Chrome
@@ -222,17 +224,51 @@ func getInitScript(ua string) string {
 			};
 			window.refreshNotificationsEnabled();
 
-			function dispatchNativeNotification(title, options) {
+			var lastNotice = '';
+			var lastNoticeTime = 0;
+			// Route a click only to the original page's Notification object.
+			var noticeTargets = new Map();
+			window.waActivateNotice = function(token) {
+				var target = noticeTargets.get(token);
+				if (!target) return;
+				noticeTargets.delete(token);
+				var event = new Event('click');
+				if (typeof target.onclick === 'function') target.onclick(event);
+				target.dispatchEvent(event);
+			};
+			function dispatchNativeNotification(title, options, target) {
 				options = options || {};
 				var body = options.body || '';
 				if (notificationsStateReady && notificationsEnabled && window.sendNativeNotification) {
-					window.sendNativeNotification(title, body);
+					var key = JSON.stringify([title, body, options.tag]);
+					var now = Date.now();
+					if (key === lastNotice && now - lastNoticeTime < 1200) return;
+					lastNotice = key;
+					lastNoticeTime = now;
+					if (window.isPrivacyModeActive && window.isPrivacyModeActive()) {
+						title = 'WhatsApp Desk';
+						body = 'New message';
+					}
+					if (target && window.sendChatNotificationNative && window.crypto && window.crypto.getRandomValues) {
+						var token = Array.from(window.crypto.getRandomValues(new Uint32Array(4))).join('');
+						noticeTargets.set(token, target);
+						if (noticeTargets.size > 32) noticeTargets.delete(noticeTargets.keys().next().value);
+						target.close = function() { noticeTargets.delete(token); };
+						window.sendChatNotificationNative(title, body, token);
+					} else {
+						window.sendNativeNotification(title, body);
+					}
 				}
 			}
 
 			window.Notification = function(title, options) {
 				options = options || {};
-				dispatchNativeNotification(title, options);
+				var events = new EventTarget();
+				this.addEventListener = events.addEventListener.bind(events);
+				this.removeEventListener = events.removeEventListener.bind(events);
+				this.dispatchEvent = events.dispatchEvent.bind(events);
+				this.close = function() {};
+				dispatchNativeNotification(title, options, this);
 				this.title = title;
 				this.body = options.body || '';
 				this.onclick = null;
@@ -440,7 +476,8 @@ func getInitScript(ua string) string {
 		}
 
 		function resolveDownloadFilename(filename, contentDisposition) {
-			var candidates = [filenameFromContentDisposition(contentDisposition), lastClickedDocName, filename];
+			var fallbackDoc = isRecentPDFIntent() ? lastClickedDocName : '';
+			var candidates = [filenameFromContentDisposition(contentDisposition), filename, fallbackDoc];
 			for (var i = 0; i < candidates.length; i++) {
 				var candidate = cleanDownloadFilename(candidates[i]);
 				if (candidate && !isPlaceholderDownloadFilename(candidate)) return candidate;
@@ -572,6 +609,12 @@ func getInitScript(ua string) string {
 				// same document can be previewed again on purpose.
 				lastDocPreviewName = '';
 				lastDocPreviewAt = 0;
+			} else if (e.target && typeof e.target.closest === 'function' &&
+				!e.target.closest('#wa-doc-modal-overlay') &&
+				!e.target.closest('[data-testid="media-viewer"]') &&
+				e.target.closest('[data-testid*="msg-container"], [role="row"], div[data-id], .message-in, .message-out, [data-testid="cell-frame-container"]')) {
+				lastClickedDocName = '';
+				lastDocumentIntentAt = 0;
 			}
 		}, true);
 
@@ -1196,10 +1239,32 @@ func getInitScript(ua string) string {
 		// read both modern OOXML and legacy binary Excel formats directly from bytes,
 		// so a hand-rolled XML/CSV parser is no longer needed here.
 
+		async function previewAttachment(name, blob, ownedUrl) {
+			if (window.dismissStuckViewer) window.dismissStuckViewer();
+			if (window.quickLookNative && window.saveBlobToDiskChunked && blob.size <= 128*1024*1024 &&
+				/\.(docx?|xlsx?|pptx?|rtf|txt|csv|pdf)$/i.test(name)) {
+				try {
+					if (await window.saveBlobToDiskChunked(blob, name, true)) {
+						if (ownedUrl) URL.revokeObjectURL(ownedUrl);
+						return;
+					}
+				} catch (err) { waDiag('doc', 'Quick Look unavailable'); }
+			}
+			if (ownedUrl || blob.size > 12*1024*1024) {
+				showInAppDocModal(name, ownedUrl, '', '', ownedUrl, blob);
+				return;
+			}
+			var reader = new FileReader();
+			reader.onloadend = function() {
+				showInAppDocModal(name, '', '', reader.result || '', '', blob);
+			};
+			reader.readAsDataURL(blob);
+		}
+
 		// In-App Document Preview Modal Overlay (PDF, Excel, Word, Text)
-		function showInAppDocModal(filename, blobUrl, savedPath, dataUri, ownedBlobUrl) {
+		function showInAppDocModal(filename, blobUrl, savedPath, dataUri, ownedBlobUrl, rawBlob) {
 			var existing = document.getElementById('wa-doc-modal-overlay');
-			if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+			if (existing && existing.disposePreview) existing.disposePreview();
 
 			// Immediately dismiss WhatsApp Web's stuck background viewer
 			if (window.dismissStuckViewer) window.dismissStuckViewer();
@@ -1287,7 +1352,7 @@ func getInitScript(ua string) string {
 				'  <button id="wa-btn-open-preview" style="background:#00a884;color:#111b21;border:none;padding:6px 14px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:4px;box-shadow:0 2px 6px rgba(0,168,132,0.3);">' +
 				'    ' + openBtnText +
 				'  </button>' +
-				'  <button id="wa-btn-folder-doc" style="background:#2a3942;color:#e9edef;border:1px solid rgba(255,255,255,0.1);padding:6px 12px;border-radius:6px;font-size:12px;font-weight:500;cursor:pointer;">' +
+				'  <button id="wa-btn-folder-doc" style="background:#2a3942;color:#e9edef;border:1px solid rgba(255,255,255,0.1);padding:6px 12px;border-radius:6px;font-size:12px;font-weight:500;cursor:pointer;' + (savedPath ? '' : 'display:none;') + '">' +
 				'    📂 Show in Folder' +
 				'  </button>' +
 				'  <button id="wa-btn-save-doc" style="background:#2a3942;color:#e9edef;border:1px solid rgba(255,255,255,0.1);padding:6px 12px;border-radius:6px;font-size:12px;font-weight:500;cursor:pointer;">' +
@@ -1319,23 +1384,29 @@ func getInitScript(ua string) string {
 			}
 
 			function renderCardFallback(hint) {
-				var displayPath = savedPath || 'Downloads folder';
+				var displayPath = savedPath || 'Not saved to disk yet';
+				var statusBadge = savedPath ? (docTypeLabel + ' · Saved') : (docTypeLabel + ' · Preview');
+				var defaultHint = savedPath
+					? ('The ' + docTypeLabel + ' is saved on your computer. Click below to open it in your default application.')
+					: ('In-app preview is not available for this ' + docTypeLabel + '. Click Download to save it, or Open to view.');
 				body.innerHTML = '' +
 					'<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;padding:40px;text-align:center;">' +
 					'  <div style="font-size:64px;margin-bottom:16px;">' + docIcon + '</div>' +
 					'  <h2 style="color:#e9edef;font-size:18px;font-weight:600;margin:0 0 8px;max-width:540px;word-break:break-all;">' + escapeHtml(filename) + '</h2>' +
-					'  <div style="color:#00a884;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:12px;">' + docTypeLabel + ' · Saved</div>' +
+					'  <div style="color:#00a884;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:12px;">' + statusBadge + '</div>' +
 					'  <p style="color:#8696a0;font-size:13px;max-width:460px;line-height:1.5;margin:0 0 16px;">' +
-					(hint || ('The ' + docTypeLabel + ' is saved on your computer. Click below to open it in your default application.')) +
+					(hint || defaultHint) +
 					'  </p>' +
 					'  <div style="font-family:monospace;font-size:11px;color:#8696a0;background:rgba(255,255,255,0.06);padding:6px 14px;border-radius:6px;max-width:520px;overflow:hidden;text-overflow:ellipsis;margin-bottom:24px;border:1px solid rgba(255,255,255,0.08);">' + escapeHtml(displayPath) + '</div>' +
 					'  <div style="display:flex;gap:12px;align-items:center;">' +
 					'    <button id="wa-btn-card-launch" style="background:#00a884;color:#111b21;border:none;padding:10px 24px;border-radius:8px;font-size:13.5px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;box-shadow:0 4px 12px rgba(0,168,132,0.3);">' +
 					openBtnText +
 					'    </button>' +
+					(savedPath ? (
 					'    <button id="wa-btn-card-folder" style="background:#2a3942;color:#e9edef;border:1px solid rgba(255,255,255,0.1);padding:10px 20px;border-radius:8px;font-size:13px;font-weight:500;cursor:pointer;">' +
 					'📂 Show in Folder' +
-					'    </button>' +
+					'    </button>'
+					) : '') +
 					'  </div>' +
 					'</div>';
 				var cardBtn = document.getElementById('wa-btn-card-launch');
@@ -1683,7 +1754,12 @@ func getInitScript(ua string) string {
 			overlay.appendChild(modal);
 			document.body.appendChild(overlay);
 
+			overlay.disposePreview = closeDocModal;
+			window.addEventListener('pagehide', closeDocModal);
 			function closeDocModal() {
+				window.removeEventListener('pagehide', closeDocModal);
+				overlay.disposePreview = null;
+				body.replaceChildren();
 				window.removeEventListener('keydown', onEsc);
 				if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
 				if (ownedBlobUrl) {
@@ -1691,6 +1767,8 @@ func getInitScript(ua string) string {
 					ownedBlobUrl = '';
 				}
 				dataUri = '';
+				blobUrl = '';
+				rawBlob = null;
 				xlsxDisposed = true;
 				resetXlsxWorker('preview closed');
 				if (window.dismissStuckViewer) window.dismissStuckViewer();
@@ -1711,12 +1789,31 @@ func getInitScript(ua string) string {
 			}
 
 			document.getElementById('wa-btn-save-doc').onclick = function() {
-				if (dataUri && window.saveDownloadedFileNative) {
-					window.saveDownloadedFileNative(filename, dataUri).then(function(p) {
-						if (p) showFloatingToast('💾 Saved: ' + filename);
-					});
-				} else if (savedPath) {
-					showFloatingToast('💾 File is saved at: ' + savedPath);
+				if (savedPath) {
+					showFloatingToast('💾 File already saved: ' + filename);
+					return;
+				}
+				function onSaved(p) {
+					if (!p) return;
+					savedPath = p;
+					rememberDownload(p);
+					if (btnFolder) btnFolder.style.display = '';
+					if (window.__waMarkSaved) window.__waMarkSaved(filename);
+					showFloatingToast('💾 Saved: ' + filename);
+				}
+				if (rawBlob && window.saveBlobToDiskChunked) {
+					window.saveBlobToDiskChunked(rawBlob, filename).then(onSaved).catch(function() {});
+				} else if (dataUri && window.saveDownloadedFileNative) {
+					window.saveDownloadedFileNative(filename, dataUri).then(onSaved).catch(function() {});
+				} else if ((ownedBlobUrl || blobUrl) && window.saveDownloadedFileNative) {
+					fetch(ownedBlobUrl || blobUrl).then(function(r) { return r.blob(); }).then(function(b) {
+						if (window.saveBlobToDiskChunked) return window.saveBlobToDiskChunked(b, filename);
+						return new Promise(function(res) {
+							var rd = new FileReader();
+							rd.onloadend = function() { window.saveDownloadedFileNative(filename, rd.result).then(res); };
+							rd.readAsDataURL(b);
+						});
+					}).then(onSaved).catch(function() {});
 				}
 			};
 
@@ -1768,21 +1865,7 @@ func getInitScript(ua string) string {
 					var isPdf = name.toLowerCase().endsWith('.pdf');
 					var previewBlob = isPdf ? blob.slice(0, blob.size, 'application/pdf') : blob;
 					var ownedBlobUrl = isPdf ? origCreateObjectURL(previewBlob) : '';
-					var reader = new FileReader();
-					reader.onloadend = function() {
-						var base64data = reader.result;
-						if (window.saveDownloadedFileNative) {
-							window.saveDownloadedFileNative(name, base64data).then(function(savedPath) {
-								showInAppDocModal(name, ownedBlobUrl, savedPath, base64data, ownedBlobUrl);
-								dismissStuckViewer();
-								showFloatingToast('📄 Document preview: ' + name);
-							});
-						} else {
-							showInAppDocModal(name, ownedBlobUrl, '', base64data, ownedBlobUrl);
-							dismissStuckViewer();
-						}
-					};
-					reader.readAsDataURL(blob);
+					previewAttachment(name, blob, ownedBlobUrl);
 				} else if (blob && isDocBlob) {
 					// The preview was suppressed, and the two reasons look
 					// identical to the user: WhatsApp's own viewer appears and
@@ -1804,21 +1887,7 @@ func getInitScript(ua string) string {
 					var isPdf = name.toLowerCase().endsWith('.pdf');
 					var previewBlob = isPdf ? blob.slice(0, blob.size, 'application/pdf') : blob;
 					var ownedBlobUrl = isPdf ? origCreateObjectURL(previewBlob) : '';
-					var reader = new FileReader();
-					reader.onloadend = function() {
-						var base64data = reader.result;
-						if (window.saveDownloadedFileNative) {
-							window.saveDownloadedFileNative(name, base64data).then(function(savedPath) {
-								showInAppDocModal(name, ownedBlobUrl, savedPath, base64data, ownedBlobUrl);
-								dismissStuckViewer();
-								showFloatingToast('📄 Document preview: ' + name);
-							});
-						} else {
-							showInAppDocModal(name, ownedBlobUrl, '', base64data, ownedBlobUrl);
-							dismissStuckViewer();
-						}
-					};
-					reader.readAsDataURL(blob);
+					previewAttachment(name, blob, ownedBlobUrl);
 				})
 				.catch(function(err) {
 					console.error('Error handling blob preview:', err);
@@ -1886,16 +1955,15 @@ func getInitScript(ua string) string {
 					}
 				}
 			}
-			var titleEl = document.querySelector('title');
-			if (titleEl && titleEl.nodeType) {
-				try {
-					new MutationObserver(syncBadge).observe(titleEl, { childList: true, characterData: true, subtree: true });
-				} catch (e) {
-					setInterval(syncBadge, 3000);
-				}
-			} else {
-				setInterval(syncBadge, 3000);
+			function observeBadge() {
+				syncBadge();
+				if (!document.head) return;
+				new MutationObserver(syncBadge).observe(document.head, {
+					childList: true, characterData: true, subtree: true
+				});
 			}
+			if (document.head) observeBadge();
+			else document.addEventListener('DOMContentLoaded', observeBadge, { once: true });
 		});
 
 		// Memory Optimization: Idle Garbage Collection
@@ -1942,10 +2010,17 @@ func getInitScript(ua string) string {
 					if (!document.hidden) return 'the window is not hidden';
 					if (navigator.onLine === false) return 'the browser reports offline';
 					if (isRecentUpload()) return 'an upload started recently';
+					if (window.__waTransfers || document.getElementById('wa-doc-modal-overlay')) return 'a document is active';
+					if (Array.from(document.querySelectorAll('video,audio')).some(function(m) { return !m.paused; })) return 'playing media';
+					if (document.querySelector('[data-icon="call-end"], [data-testid="media-viewer"]')) return 'media is active';
+					var draft = document.querySelector('footer [contenteditable="true"]');
+					if (draft && draft.textContent.trim()) return 'unsent draft';
 					if (document.querySelector(IDLE_RELOAD_BUSY_SELECTOR)) return 'a progress indicator or open dialog is on screen';
 					// A page that has not finished loading, or that is sitting on the
 					// linking screen, has nothing worth reclaiming.
 					if (!document.getElementById('pane-side')) return 'the chat list is not loaded (still starting up, or not signed in)';
+					if (window.__waSessionState !== 'signed-in') return 'the session state is not confirmed signed-in';
+					if (!window.__waSessionStableSince || (Date.now() - window.__waSessionStableSince) < 60000) return 'the signed-in session has not been stable for one minute';
 					return '';
 				} catch (e) {
 					return 'the check threw: ' + e;
@@ -1969,7 +2044,7 @@ func getInitScript(ua string) string {
 				try { window.reportSessionStateNative(state, detail || ''); } catch (e) {}
 			}
 			function sessionState() {
-				if (document.getElementById('pane-side')) return 'signed-in';
+				if (document.getElementById('pane-side') || document.querySelector('[data-testid="chat-list"], #side [role="grid"]')) return 'signed-in';
 				if (document.querySelector('div[data-ref] canvas, canvas[aria-label*="QR"], canvas[aria-label*="qr"]')) return 'signed-out';
 				return ''; // still loading, or a screen that is neither
 			}
@@ -1986,13 +2061,31 @@ func getInitScript(ua string) string {
 			}
 			function checkSessionState() {
 				var state = sessionState();
-				if (!state || state === lastSessionState) return;
+				if (!state) {
+					window.__waSessionStableSince = 0;
+					return;
+				}
+				if (state === lastSessionState) {
+					if (state === 'signed-in' && !window.__waSessionStableSince) window.__waSessionStableSince = Date.now();
+					return;
+				}
 				lastSessionState = state;
+				window.__waSessionState = state;
+				window.__waSessionStableSince = state === 'signed-in' ? Date.now() : 0;
+				window.dispatchEvent(new Event('wa-session-change'));
 				report(state, state === 'signed-out' ? signedOutDetail() : '');
 			}
 			report('page-load', '');
 			setTimeout(checkSessionState, 1500);
-			setInterval(checkSessionState, 5000);
+			var sessionTimer;
+			function monitorSession() {
+				clearTimeout(sessionTimer);
+				checkSessionState();
+				sessionTimer = setTimeout(monitorSession, document.hidden && lastSessionState === 'signed-in' ? 20000 : 5000);
+			}
+			document.addEventListener('visibilitychange', monitorSession);
+			window.addEventListener('online', monitorSession);
+			sessionTimer = setTimeout(monitorSession, 5000);
 		});
 
 		// Debounced window resize persistence
@@ -2020,7 +2113,10 @@ func getInitScript(ua string) string {
 			if (!toast) {
 				toast = document.createElement('div');
 				toast.id = 'wa-hud-toast';
-				toast.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);background:rgba(32,44,51,0.94);backdrop-filter:blur(10px);color:#00a884;border:1px solid rgba(0,168,132,0.4);border-radius:20px;padding:8px 20px;font-size:12.5px;font-weight:600;z-index:2147483647;box-shadow:0 8px 24px rgba(0,0,0,0.6);transition:all 0.22s cubic-bezier(0.16,1,0.3,1);opacity:0;display:flex;align-items:center;gap:12px;max-width:90vw;';
+				toast.setAttribute('role', 'status');
+				toast.setAttribute('aria-live', 'polite');
+				toast.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);background:#172a32;color:#f4faf8;border:1px solid #365059;border-radius:12px;padding:11px 16px;font:500 13px/1.4 -apple-system,system-ui,sans-serif;z-index:2147483647;box-shadow:0 4px 16px #0003;opacity:0;display:flex;align-items:center;gap:12px;max-width:min(86vw,480px);';
+				if (!window.matchMedia || !window.matchMedia('(prefers-reduced-motion: reduce)').matches) toast.style.transition = 'opacity 150ms, transform 150ms';
 				var parent = document.body || document.documentElement;
 				if (parent) parent.appendChild(toast);
 			}
@@ -2056,6 +2152,7 @@ func getInitScript(ua string) string {
 				toast.style.opacity = '0';
 				toast.style.transform = 'translateX(-50%) translateY(0)';
 				toast.style.pointerEvents = 'none';
+				toast.replaceChildren();
 			}, action ? 6000 : 2500);
 		}
 		window.showFloatingToast = showFloatingToast;
@@ -4284,14 +4381,12 @@ func getInitScript(ua string) string {
 					try { observer.observe(target, { childList: true, subtree: true }); } catch (e) {}
 				}
 
-				// Also re-check on navigation
-				var lastUrl = location.href;
-				setInterval(function() {
-					if (location.href !== lastUrl) {
-						lastUrl = location.href;
-						setTimeout(enableSpellCheckOnTextareas, 300);
-					}
-				}, 1000);
+				function refreshSpellCheck() {
+					if (!document.hidden) enableSpellCheckOnTextareas();
+				}
+				window.addEventListener('popstate', refreshSpellCheck);
+				window.addEventListener('hashchange', refreshSpellCheck);
+				document.addEventListener('visibilitychange', refreshSpellCheck);
 			}
 
 			// Expose toggle for settings
@@ -4425,6 +4520,16 @@ func getInitScript(ua string) string {
 			});
 		});
 
+		// Only retain the current page's recent downloads, never attachment data.
+		var recentDownloads = new Map();
+		function rememberDownload(path) {
+			if (!path) return;
+			recentDownloads.delete(path);
+			recentDownloads.set(path, path.split(/[\\/]/).pop());
+			if (recentDownloads.size > 50) recentDownloads.delete(recentDownloads.keys().next().value);
+			window.dispatchEvent(new Event('wa-download-saved'));
+		}
+
 		// Automatic Download & Document Preview Interceptor for Chat Files & Media
 		waRunModule('document-viewer', function() {
 			var activeDownloadKeys = Object.create(null);
@@ -4452,18 +4557,14 @@ func getInitScript(ua string) string {
 			}
 
 			function markDownloadComplete(requestKey, savedPath) {
-				var completedRequest = { status: 'complete', savedPath: savedPath };
-				activeDownloadKeys[requestKey] = completedRequest;
+				releaseDownloadRequest(requestKey);
+				rememberDownload(savedPath);
+				if (Object.keys(savedDownloadPaths).length > 100) delete savedDownloadPaths[Object.keys(savedDownloadPaths)[0]];
 				// Tell the badge layer this filename is now on disk so the next
 				// scan badges it without a redundant native stat.
 				var savedBase = (savedPath || '').split(/[\\/]/).pop();
 				if (savedBase && window.__waMarkSaved) window.__waMarkSaved(savedBase);
-				// Retain only the tiny path entry, never the Blob or base64 payload.
-				setTimeout(function() {
-					if (activeDownloadKeys[requestKey] === completedRequest) {
-						delete activeDownloadKeys[requestKey];
-					}
-				}, 300000);
+
 			}
 
 			function isDocumentFileName(name) {
@@ -4478,16 +4579,17 @@ func getInitScript(ua string) string {
 			// Stream blobs across the native bridge in bounded chunks. Passing one
 			// data URL for a large video duplicated the entire payload in WebKit/
 			// WebView2, the bridge, and Go, commonly ending in a failed or 0-byte save.
-			function saveBlobChunked(blob, filename) {
+			function saveBlobChunked(blob, filename, preview) {
 				var id = 'dl-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
 				var chunkSize = 256 * 1024;
 				if (!window.beginChunkedDownloadNative || !window.appendDownloadChunkNative || !window.finishChunkedDownloadNative) {
 					return Promise.reject(new Error('chunked download bridge unavailable'));
 				}
+				window.__waTransfers = (window.__waTransfers || 0) + 1;
 				return window.beginChunkedDownloadNative(id, filename).then(function(ok) {
 					if (!ok) throw new Error('could not start download');
 					function sendChunk(offset) {
-						if (offset >= blob.size) return window.finishChunkedDownloadNative(id);
+						if (offset >= blob.size) return preview ? window.quickLookNative(id) : window.finishChunkedDownloadNative(id);
 						return blob.slice(offset, Math.min(offset + chunkSize, blob.size)).arrayBuffer().then(function(buffer) {
 							var bytes = new Uint8Array(buffer);
 							var binary = '';
@@ -4502,8 +4604,9 @@ func getInitScript(ua string) string {
 				}).catch(function(err) {
 					if (window.abortChunkedDownloadNative) window.abortChunkedDownloadNative(id);
 					throw err;
-				});
+				}).finally(function() { window.__waTransfers--; });
 			}
+			window.saveBlobToDiskChunked = saveBlobChunked;
 
 			function captureDownload(href, filename, shouldAutoOpen) {
 				filename = resolveDownloadFilename(filename, '');
@@ -4518,48 +4621,44 @@ func getInitScript(ua string) string {
 				}
 				activeDownloadKeys[requestKey] = { status: 'downloading' };
 
-				showFloatingToast(isDoc ? ('📄 Opening preview: ' + filename + '...') : ('⏳ Downloading: ' + filename + '...'));
+				showFloatingToast(shouldAutoOpen ? ('📄 Opening preview: ' + filename + '...') : ('⏳ Downloading: ' + filename + '...'));
 				fetch(href)
 					.then(function(response) {
-						if (!response) return null;
+						if (!response || response.ok === false) throw new Error('Attachment unavailable');
 						filename = resolveDownloadFilename(filename, response.headers.get('Content-Disposition'));
 						return response.blob();
 					})
 					.then(function(blob) {
-						if (!blob) return;
+						if (!blob) {
+							releaseDownloadRequest(requestKey);
+							return;
+						}
 						var isPdf = filename.toLowerCase().endsWith('.pdf');
 						var previewBlob = isPdf ? blob.slice(0, blob.size, 'application/pdf') : blob;
-						var ownedBlobUrl = isPdf ? origCreateObjectURL(previewBlob) : '';
-						saveBlobChunked(blob, filename).then(function(savedPath) {
+						var ownedBlobUrl = isPdf && shouldAutoOpen ? origCreateObjectURL(previewBlob) : '';
+						if (shouldAutoOpen) {
+							releaseDownloadRequest(requestKey);
+							previewAttachment(filename, blob, ownedBlobUrl);
+							return;
+						}
+						saveBlobChunked(blob, filename).then(async function(savedPath) {
 									if (savedPath) {
 										var alreadySaved = savedDownloadPaths[savedPath] === true;
 										savedDownloadPaths[savedPath] = true;
 										markDownloadComplete(requestKey, savedPath);
-										// Non-empty only when the configured folder could not be
-										// used and the file went to the default one instead.
-										// Saying nothing would hide where the file actually is.
-										var relocated = window.getLastDownloadIssueNative ? window.getLastDownloadIssueNative() : '';
-										if (shouldAutoOpen) {
-										showInAppDocModal(filename, ownedBlobUrl || href, savedPath, '', ownedBlobUrl);
-											if (window.dismissStuckViewer) window.dismissStuckViewer();
-											showFloatingToast(relocated ? ('📄 Preview opened, saved to the default folder: ' + filename)
-												: (alreadySaved ? ('📄 Already saved: ' + filename) : ('📄 Preview opened: ' + filename)), openFolderAction());
-										} else {
-											showFloatingToast(relocated ? ('💾 Saved to the default folder: ' + filename)
-												: (alreadySaved ? ('💾 File already saved: ' + filename) : ('💾 Saved successfully: ' + filename)), openFolderAction());
-										}
+										var relocated = window.getLastDownloadIssueNative ? await window.getLastDownloadIssueNative() : '';
+										showFloatingToast(relocated ? ('💾 Saved to the default folder: ' + filename)
+											: (alreadySaved ? ('📄 Already saved: ' + filename) : ('💾 Saved successfully: ' + filename)), openFolderAction());
 									} else {
 										if (ownedBlobUrl) URL.revokeObjectURL(ownedBlobUrl);
-										// The native side knows why it refused. Reporting the bare
-										// failure is what made #68 impossible to act on.
-										var reason = window.getLastDownloadIssueNative ? window.getLastDownloadIssueNative() : '';
+										var reason = window.getLastDownloadIssueNative ? await window.getLastDownloadIssueNative() : '';
 										waDiag('download', 'save failed for ' + filename + (reason ? (': ' + reason) : ' (no reason reported)'));
 										showFloatingToast('❌ Failed to save file.' + (reason ? (' — ' + reason) : ''));
 										releaseDownloadRequest(requestKey);
 									}
-								}).catch(function(err) {
+								}).catch(async function(err) {
 									if (ownedBlobUrl) URL.revokeObjectURL(ownedBlobUrl);
-									var reason = window.getLastDownloadIssueNative ? window.getLastDownloadIssueNative() : '';
+									var reason = window.getLastDownloadIssueNative ? await window.getLastDownloadIssueNative() : '';
 									waDiag('download', 'chunked save failed for ' + filename + ': ' + String(err));
 									showFloatingToast('❌ Error saving file.' + (reason ? (' — ' + reason) : ''));
 									releaseDownloadRequest(requestKey);
@@ -4606,8 +4705,17 @@ func getInitScript(ua string) string {
 			}
 			document.addEventListener('click', function(e) {
 				var target = e.target;
-				if (target && target.closest &&
-					(target.closest(viewerDownloadSelector) || isExplicitDownloadMenuItem(target))) {
+				if (!target || !target.closest || forwardingDocumentDownload) return;
+				var download = target.closest(viewerDownloadSelector);
+				var menu = isExplicitDownloadMenuItem(target);
+				// WhatsApp labels the entire attachment card "Download <filename>".
+				// Keep the separate arrow, menu and viewer actions as explicit saves.
+				if (!menu && extractDocumentName(target) && !target.closest('[data-testid="media-viewer"]') &&
+					!target.closest('[data-icon*="download"]') && (!download || download.querySelector('[data-icon*="download"]') && download.textContent.trim())) {
+					lastExplicitDownloadAt = 0;
+					return;
+				}
+				if (download || menu) {
 					markExplicitDownload();
 				}
 			}, true);
@@ -4658,6 +4766,51 @@ func getInitScript(ua string) string {
 				return null;
 			}
 
+			// Did this download come from OPENING a document (clicking its bubble)
+			// rather than from a Download button or menu item? WhatsApp Web now
+			// delivers an opened document through the same download anchor as an
+			// explicit download, so the anchor alone cannot tell them apart. The
+			// gesture can: a bubble click records the document's name, while a
+			// Download control records an explicit download. Treating every
+			// anchor as explicit is why opened documents were saved but never
+			// previewed.
+			function bubbleIntentFor(name) {
+				if (!lastClickedDocName || !isDocumentFileName(lastClickedDocName)) return false;
+				var age = Date.now() - lastDocumentIntentAt;
+				// The document the user clicked: allow for a large file taking a
+				// while to arrive. Any other name only counts right after a click.
+				var same = cleanDownloadFilename(lastClickedDocName).toLowerCase() === cleanDownloadFilename(name).toLowerCase();
+				return age < (same ? 120000 : 20000);
+			}
+
+			function downloadOpensDocument(name) {
+				return isDocumentFileName(name) && bubbleIntentFor(name) && !isRecentExplicitDownload();
+			}
+
+			function startAnchorDownload(href, name, via) {
+				var opens = downloadOpensDocument(name);
+				var reason = opens ? 'preview' : 'save only';
+				// Never open the same document twice in a row: dismissing
+				// WhatsApp's viewer can make it hand the file over again.
+				if (opens && name === lastDocPreviewName && (Date.now() - lastDocPreviewAt) < docPreviewCooldownMs) {
+					opens = false;
+					reason = 'save only (already previewed)';
+				}
+				waDiag('download', via + ': ' + name + ' -> ' + reason +
+					' (bubble intent=' + bubbleIntentFor(name) + ', explicit=' + isRecentExplicitDownload() + ')');
+				if (opens) {
+					lastDocPreviewName = name;
+					lastDocPreviewAt = Date.now();
+				} else {
+					if (!isDocumentFileName(name) || !bubbleIntentFor(name)) {
+						markExplicitDownload();
+					}
+					lastClickedDocName = '';
+					lastDocumentIntentAt = 0;
+				}
+				captureDownload(href, name, opens);
+			}
+
 			// Hook 1: Override HTMLAnchorElement.prototype.click (programmatic downloads)
 			var originalAnchorClick = HTMLAnchorElement.prototype.click;
 			HTMLAnchorElement.prototype.click = function() {
@@ -4665,10 +4818,7 @@ func getInitScript(ua string) string {
 				var href = this.href || this.getAttribute('href');
 				if ((downloadAttr !== null || this.download) && href && (href.indexOf('blob:') === 0 || href.indexOf('data:') === 0)) {
 					var name = resolveDownloadFilename(downloadAttr || this.download || lastClickedDocName || 'whatsapp_media', '');
-					// An explicit download anchor means save only. Opening a document
-					// preview is reserved for clicking the document itself.
-					markExplicitDownload();
-					captureDownload(href, name, false);
+					startAnchorDownload(href, name, 'anchor');
 					return;
 				}
 				return originalAnchorClick.apply(this, arguments);
@@ -4685,9 +4835,7 @@ func getInitScript(ua string) string {
 							e.preventDefault();
 							e.stopPropagation();
 							var name = resolveDownloadFilename(downloadAttr || target.download || lastClickedDocName || 'whatsapp_media', '');
-							// The user clicked Download directly: do not open a second preview.
-							markExplicitDownload();
-							captureDownload(href, name, false);
+							startAnchorDownload(href, name, 'link click');
 							return;
 						}
 					}
@@ -5248,7 +5396,7 @@ func getInitScript(ua string) string {
 			window.showSettingsModal = function() {
 				if (document.getElementById('wa-settings-overlay')) {
 					var ex = document.getElementById('wa-settings-overlay');
-					if (ex.parentNode) ex.parentNode.removeChild(ex);
+					ex.disposeSettings();
 					return;
 				}
 
@@ -5279,6 +5427,46 @@ func getInitScript(ua string) string {
 					'</div>' +
 					'<button id="wa-settings-close-x" style="background:transparent;border:none;cursor:pointer;font-size:18px;line-height:1;padding:4px 8px;border-radius:4px;">✕</button>';
 				modal.appendChild(header);
+				var commands = document.createElement('div');
+				commands.style.cssText = 'padding:12px 0;flex-shrink:0';
+				commands.innerHTML = '<input type="search" aria-label="Find a command" placeholder="Find a command · Shift + Cmd/Ctrl + P" style="width:100%;padding:10px 12px;box-sizing:border-box;border:1px solid #8696a080;background:transparent;border-radius:10px;font:inherit;color:inherit">' +
+					'<div style="display:grid;gap:4px"></div>';
+				commands.className = 'wa-text-primary';
+				modal.appendChild(commands);
+				var commandInput = commands.firstElementChild;
+				var commandList = commands.lastElementChild;
+				var actions = [
+					['Recent downloads', function() { historyPanel.open = true; search.focus(); }],
+					['Open downloads folder', function() { window.openDownloadDirNative(); }],
+					['Notification settings', function() { document.getElementById('wa-action-toggle-notifications').focus(); }],
+					['Toggle privacy mode', function() { document.getElementById('wa-action-toggle-priv').click(); }],
+					['Check for updates', function() { document.getElementById('wa-btn-check-updates-modal').click(); }],
+					['Run diagnostics', function() { document.getElementById('wa-btn-run-diagnostics').click(); }]
+				];
+				function filterCommands() {
+					commandList.replaceChildren();
+					var query = commandInput.value.trim().toLowerCase();
+					actions.forEach(function(action) {
+						if (!action[0].toLowerCase().includes(query)) return;
+						var button = document.createElement('button');
+						button.textContent = action[0];
+						button.style.cssText = 'text-align:left;background:#00a88414;color:inherit;border:0;border-radius:6px;padding:9px;cursor:pointer';
+						button.onclick = function() {
+							commandInput.value = '';
+							commandList.replaceChildren();
+							action[1]();
+						};
+						commandList.appendChild(button);
+					});
+					if (!commandList.childElementCount) commandList.textContent = 'No matching commands';
+				}
+				commandInput.oninput = commandInput.onfocus = filterCommands;
+				commandInput.onkeydown = function(e) {
+					if (e.key === 'Enter' && commandList.firstElementChild) {
+						e.preventDefault();
+						commandList.firstElementChild.click();
+					}
+				};
 
 				// Section 0: Theme Switcher Segmented Control
 				var themeBox = document.createElement('div');
@@ -5294,6 +5482,19 @@ func getInitScript(ua string) string {
 					'  <button id="wa-theme-btn-light" class="wa-theme-btn" style="padding:5px 10px;border-radius:6px;font-size:11.5px;cursor:pointer;border-width:1px;border-style:solid;font-weight:500;">Light</button>' +
 					'  <button id="wa-theme-btn-system" class="wa-theme-btn" style="padding:5px 10px;border-radius:6px;font-size:11.5px;cursor:pointer;border-width:1px;border-style:solid;font-weight:500;">System</button>' +
 					'</div>';
+				modal.setAttribute('role', 'dialog');
+				modal.setAttribute('aria-labelledby', 'wa-modal-title');
+				header.style.cssText += 'position:sticky;top:0;z-index:2;background:inherit;flex-shrink:0;';
+				var connection = header.querySelector('#wa-modal-sub');
+				function updateConnection() {
+					connection.textContent = 'v__WA_APP_VERSION__ · ' + (navigator.onLine === false ? 'Offline · Waiting for network' :
+						window.__waSessionState === 'signed-in' ? 'Signed in' :
+						window.__waSessionState === 'signed-out' ? 'Link your phone' : 'Checking session…');
+				}
+				updateConnection();
+				window.addEventListener('offline', updateConnection);
+				window.addEventListener('wa-session-change', updateConnection);
+				window.addEventListener('online', updateConnection);
 				modal.appendChild(themeBox);
 
 				// Section 1: Quick Interactive Controls (2-Column Grid)
@@ -5323,16 +5524,52 @@ func getInitScript(ua string) string {
 				var cardNotifications = document.createElement('div');
 				cardNotifications.className = 'wa-modal-card';
 				cardNotifications.style.cssText = 'border-radius:0;border-width:0 0 1px;border-style:solid;padding:12px 0;display:flex;align-items:center;justify-content:space-between;gap:16px;';
-				cardNotifications.innerHTML = '' +
-					'<div>' +
-					'  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:2px;">' +
-					'    <strong class="wa-text-primary" style="font-size:12.5px;">Desktop Notifications</strong>' +
-					'    <span id="wa-badge-notifications" style="font-size:10px;padding:1px 5px;border-radius:4px;font-weight:600;">...</span>' +
-					'  </div>' +
-					'  <div class="wa-text-muted" style="font-size:11px;">Allow or block system notifications on macOS, Linux, and Windows.</div>' +
-					'</div>' +
-					'<button id="wa-action-toggle-notifications" class="wa-card-btn" style="flex-shrink:0;min-width:78px;padding:4px 10px;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;border-width:1px;border-style:solid;">Disable</button>';
+				cardNotifications.style.display = 'block';
+				cardNotifications.innerHTML =
+					'<div style="display:flex;align-items:center;gap:10px">' +
+					'<strong class="wa-text-primary" style="font-size:14px;flex:1">Desktop Notifications</strong>' +
+					'<span id="wa-badge-notifications" style="font-size:12px"></span>' +
+					'<button type="button" role="switch" aria-label="Desktop notifications" id="wa-action-toggle-notifications" style="width:38px;height:23px;border:0;border-radius:14px;padding:3px;cursor:pointer"><span style="display:block;background:white;width:17px;height:17px;border-radius:50%"></span></button></div>';
 				quickGrid.appendChild(cardNotifications);
+				if (window.getNotificationOptionsNative) {
+					var controls = document.createElement('div');
+					controls.className = 'wa-text-primary';
+					controls.style.cssText = 'display:grid;gap:11px;margin-top:10px;font-size:13px';
+					controls.innerHTML =
+						'<div class="wa-text-muted" id="wa-notice-status" role="status">Checking macOS permission…</div>' +
+						'<label><input type="checkbox" disabled style="accent-color:#008069"> Play sound</label>' +
+						'<label><input type="checkbox" disabled style="accent-color:#008069"> Show sender and message</label>' +
+						'<div style="display:flex;align-items:center;gap:12px"><button type="button" class="wa-card-btn" style="padding:6px 12px;border-radius:8px;cursor:pointer">Test alert</button><span class="wa-text-muted">Active account only</span></div>';
+					cardNotifications.appendChild(controls);
+					var choices = controls.querySelectorAll('input');
+					var testAlert = controls.querySelector('button');
+					window.waNotificationStatus = function(status) {
+						var line = document.getElementById('wa-notice-status');
+						if (line) line.textContent = 'macOS · ' + status;
+					};
+					function lockChoices(busy) {
+						choices.forEach(function(input) { input.disabled = busy; });
+					}
+					Promise.resolve(window.getNotificationOptionsNative()).then(function(options) {
+						choices[0].checked = options.sound;
+						choices[1].checked = options.preview;
+						lockChoices(false);
+					}).catch(function() { window.waNotificationStatus('Settings unavailable'); });
+					controls.onchange = async function(event) {
+						var input = event.target;
+						lockChoices(true);
+						try {
+							if (!await window.setNotificationOptionsNative(choices[0].checked, choices[1].checked)) throw Error();
+						} catch (err) {
+							input.checked = !input.checked;
+							showFloatingToast('Could not save notification settings');
+						} finally { lockChoices(false); }
+					};
+					testAlert.onclick = function() {
+						window.sendNativeNotification('WhatsApp Desk', 'Test notification');
+						window.getNotificationOptionsNative();
+					};
+				}
 
 				// Card 1: Privacy Mode
 				var cardPrivacy = document.createElement('div');
@@ -5437,9 +5674,64 @@ func getInitScript(ua string) string {
 					'</div>' +
 					'<label style="display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;margin-top:2px;">' +
 					'  <input type="checkbox" id="wa-organize-month" style="width:14px;height:14px;accent-color:#00a884;cursor:pointer;margin:0;" />' +
-					'  <span class="wa-text-muted" style="font-size:11px;">Organize into monthly subfolders (2026-09)</span>' +
+					'  <span class="wa-text-muted" style="font-size:11px;">Organize into monthly subfolders</span>' +
 					'</label>';
 				modal.appendChild(folderSection);
+				var historyPanel = document.createElement('details');
+				historyPanel.className = 'wa-text-primary';
+				historyPanel.style.cssText = 'padding:12px 0;font-size:13px;flex-shrink:0;';
+				historyPanel.innerHTML = '<summary style="cursor:pointer;font-weight:600">Recent downloads</summary>' +
+					'<input type="search" placeholder="Search downloads" aria-label="Search recent downloads" style="box-sizing:border-box;width:100%;padding:8px;margin:10px 0;border-radius:8px;background:transparent;color:inherit;border:1px solid #8696a080">' +
+					'<div style="max-height:180px;overflow:auto;overscroll-behavior:contain"></div>';
+				var search = historyPanel.querySelector('input');
+				var results = historyPanel.querySelector('div');
+				var historyRevision = 0;
+				if (window.clearDownloadHistoryNative) {
+					var clearHistory = document.createElement('button');
+					clearHistory.textContent = 'Clear history · Keep files';
+					clearHistory.className = 'wa-card-btn';
+					clearHistory.style.cssText = 'padding:6px 10px;margin-top:8px;border-radius:8px;cursor:pointer;';
+					clearHistory.onclick = async function() {
+						if (await window.clearDownloadHistoryNative()) {
+							recentDownloads.clear();
+							historyRows = null;
+							renderDownloads();
+						} else showFloatingToast('Could not clear download history');
+					};
+					historyPanel.appendChild(clearHistory);
+				}
+				var historyRows;
+				async function renderDownloads(event) {
+					if (event && event.type === 'wa-download-saved') historyRows = null;
+					var revision = ++historyRevision;
+					results.replaceChildren();
+					if (!historyPanel.open) return;
+					if (window.isPrivacyModeActive && window.isPrivacyModeActive()) {
+						results.textContent = 'Hidden in Privacy Mode';
+						return;
+					}
+					var query = search.value.trim().toLowerCase();
+					if (window.listRecentDownloadsNative && !historyRows) {
+						var rows = await window.listRecentDownloadsNative();
+						if (revision !== historyRevision || !historyPanel.isConnected) return;
+						historyRows = rows.map(function(row) { return [row.id, row.name]; });
+					}
+					(historyRows || Array.from(recentDownloads.entries()).reverse()).forEach(function(entry) {
+						if (!entry[1].toLowerCase().includes(query)) return;
+						var file = document.createElement('button');
+						file.textContent = entry[1];
+						file.style.cssText = 'display:block;width:100%;text-align:left;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;background:transparent;color:inherit;border:0;padding:8px;cursor:pointer';
+						file.onclick = async function() {
+							var open = window.openRecentDownloadNative || window.openFileNative;
+							if (!open || !await open(entry[0])) showFloatingToast('Could not open file directly');
+						};
+						results.appendChild(file);
+					});
+					if (!results.childElementCount) results.textContent = query ? 'No matching files' : 'No recent downloads';
+				}
+				search.oninput = historyPanel.ontoggle = renderDownloads;
+				window.addEventListener('wa-download-saved', renderDownloads);
+				modal.appendChild(historyPanel);
 
 				// Section 3: Maintenance & Update Actions
 				var actionsSection = document.createElement('div');
@@ -5532,7 +5824,13 @@ func getInitScript(ua string) string {
 				modal.addEventListener('pointerdown', function(e) { e.stopPropagation(); });
 				modal.addEventListener('click', function(e) { e.stopPropagation(); });
 
+				overlay.disposeSettings = closeSettings;
 				function closeSettings() {
+					window.removeEventListener('offline', updateConnection);
+					window.removeEventListener('wa-session-change', updateConnection);
+					window.removeEventListener('online', updateConnection);
+					window.removeEventListener('wa-download-saved', renderDownloads);
+					window.waNotificationStatus = null;
 					window.removeEventListener('keydown', onKeyClose);
 					window.syncModalTheme = null;
 					if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
@@ -5619,15 +5917,18 @@ func getInitScript(ua string) string {
 						(currentTheme === 'dark');
 					var accent = isThemeDark ? '#00a884' : '#008069';
 
+					renderDownloads();
 					var privActive = window.isPrivacyModeActive ? window.isPrivacyModeActive() : false;
 					var notificationActive = window.isNotificationsEnabled ? window.isNotificationsEnabled() : true;
 					var badgeNotifications = document.getElementById('wa-badge-notifications');
 					var btnNotifications = document.getElementById('wa-action-toggle-notifications');
 					if (badgeNotifications && btnNotifications) {
-						badgeNotifications.textContent = notificationActive ? 'Enabled' : 'Disabled';
-						badgeNotifications.style.background = notificationActive ? (isThemeDark ? 'rgba(0,168,132,0.15)' : 'rgba(0,128,105,0.15)') : 'transparent';
+						badgeNotifications.textContent = notificationActive ? 'On' : 'Off';
 						badgeNotifications.style.color = notificationActive ? accent : '#8696a0';
-						btnNotifications.textContent = notificationActive ? 'Disable' : 'Enable';
+						btnNotifications.setAttribute('aria-checked', String(notificationActive));
+						btnNotifications.style.background = notificationActive ? accent : '#78858c';
+						btnNotifications.firstElementChild.style.transform = notificationActive ? 'translateX(15px)' : '';
+						if (testAlert) testAlert.disabled = !notificationActive;
 					}
 					var badgePriv = document.getElementById('wa-badge-priv');
 					var btnPriv = document.getElementById('wa-action-toggle-priv');
@@ -5812,7 +6113,11 @@ func getInitScript(ua string) string {
 				}
 				var idleReloadBox = document.getElementById('wa-idle-memory-reload');
 				if (idleReloadBox) {
-					idleReloadBox.checked = !!(window.getIdleMemoryReloadNative && window.getIdleMemoryReloadNative());
+					idleReloadBox.disabled = true;
+					Promise.resolve(window.getIdleMemoryReloadNative()).then(function(enabled) {
+						idleReloadBox.checked = !!enabled;
+						idleReloadBox.disabled = false;
+					});
 					idleReloadBox.onchange = function() {
 						if (window.setIdleMemoryReloadNative) window.setIdleMemoryReloadNative(idleReloadBox.checked);
 						showFloatingToast(idleReloadBox.checked ?
@@ -6004,6 +6309,14 @@ func getInitScript(ua string) string {
 		waRunModule('core-shortcuts', function() {
 			// Cmd/Ctrl+, opens Settings; Cmd/Ctrl+Shift+D opens the downloads
 			// folder. Both are also reachable from the Control Center itself.
+			window.addEventListener('keydown', function(e) {
+				if (!(e.metaKey || e.ctrlKey) || !e.shiftKey || e.altKey || e.code !== 'KeyP' || e.repeat) return;
+				e.preventDefault();
+				e.stopImmediatePropagation();
+				if (!document.getElementById('wa-settings-overlay')) window.showSettingsModal();
+				var input = document.querySelector('#wa-settings-container input[aria-label="Find a command"]');
+				if (input) input.focus();
+			}, true);
 			function isSettingsChord(e) {
 				return (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey &&
 					(e.key === ',' || e.key === '<' || e.code === 'Comma');
@@ -6134,7 +6447,7 @@ func getInitScript(ua string) string {
 			setTimeout(mount, 4000);
 		});
 
-	` + "\n" + getOnboardingScript()
+	` + "\n" + getOnboardingScript() + "\n})();"
 	// Single source of truth: every UI version string flows from appVersion
 	// (overridable at link time via -ldflags "-X main.appVersion=...").
 	return strings.ReplaceAll(script, "__WA_APP_VERSION__", appVersion)

@@ -684,7 +684,63 @@ async function checkPrivacyScrollDeferral() {
   return failures;
 }
 
+async function checkNotifications() {
+  const dom = new JSDOM(HEAD_BARE, {
+    runScripts: 'outside-only', pretendToBeVisual: true,
+    url: 'https://web.whatsapp.com/', virtualConsole: new VirtualConsole(),
+  });
+  const { window } = dom;
+  try {
+    const sent = [];
+    window.sendNativeNotification = (...args) => sent.push(args);
+    window.getNotificationsEnabledNative = async () => true;
+    window.getNotificationOptionsNative = async () => ({sound:true, preview:false});
+    let saved;
+    window.setNotificationOptionsNative = async (...args) => { saved = args; return true; };
+    patchLayout(window);
+    window.eval(script);
+    await nextFrame(window);
+    window.isPrivacyModeActive = () => true;
+    new window.Notification('Alice', {body:'private'});
+    new window.Notification('Alice', {body:'private'});
+    if (JSON.stringify(sent) !== JSON.stringify([['WhatsApp Desk','New message']])) throw Error('notification privacy or duplicate');
+    window.dispatchEvent(new window.KeyboardEvent('keydown', { key:',', ctrlKey:true, bubbles:true }));
+    await nextFrame(window);
+    const group = window.document.getElementById('wa-notice-status').parentElement;
+    const inputs = group.querySelectorAll('input');
+    if (!inputs[0].checked || inputs[1].checked) throw Error('notification preference load');
+    inputs[0].click();
+    await nextFrame(window);
+    if (JSON.stringify(saved) !== '[false,false]') throw Error('notification preference save');
+    let token;
+    let clicks = 0;
+    window.sendChatNotificationNative = (_, __, id) => { token = id; };
+    const notice = new window.Notification('Example');
+    notice.onclick = () => clicks++;
+    if (!token) throw Error('native notice missing token');
+    window.waActivateNotice(token);
+    window.waActivateNotice(token);
+    if (clicks !== 1) throw Error('notification click routing');
+    window.showSettingsModal();
+    if (window.syncModalTheme || window.waNotificationStatus) throw Error('settings retained after close');
+    window.dispatchEvent(new window.KeyboardEvent('keydown', {metaKey:true, shiftKey:true, code:'KeyP'}));
+    await nextFrame(window);
+    const input = window.document.activeElement;
+    if (input.getAttribute('aria-label') !== 'Find a command') throw Error('shortcut focus');
+    input.value = 'recent';
+    input.dispatchEvent(new window.Event('input'));
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key:'Enter' }));
+    if (!window.document.querySelector('#wa-settings-container details[open]')) throw Error('recent downloads command');
+    await window.setNotificationsEnabled(false);
+    new window.Notification('Bob');
+    if (sent.length !== 1) throw Error('disabled notifications');
+  } finally {
+    window.close();
+  }
+}
+
 async function main() {
+  await checkNotifications();
   let failures = 0;
   for (const [label, transform, envMutate, , head] of cases) {
     const r = await run(transform, envMutate, head);

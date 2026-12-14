@@ -39,14 +39,7 @@ func unzipArchive(srcZip, destDir string) error {
 		}
 
 		if f.Mode()&os.ModeSymlink != 0 {
-			rc, err := f.Open()
-			if err != nil {
-				continue
-			}
-			linkTarget, _ := io.ReadAll(rc)
-			rc.Close()
-			_ = os.Symlink(string(linkTarget), targetPath)
-			continue
+			return fmt.Errorf("unexpected symbolic link in update")
 		}
 
 		outFile, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
@@ -81,8 +74,16 @@ func applyUpdateDarwin(zipPath string) error {
 		return fmt.Errorf("unable to determine app bundle path")
 	}
 
-	extractDir := filepath.Join(os.TempDir(), "whatsapp_update_extracted")
-	_ = os.RemoveAll(extractDir)
+	extractDir, err := os.MkdirTemp("", "whatsapp-update-*")
+	if err != nil {
+		return err
+	}
+	started := false
+	defer func() {
+		if !started {
+			os.RemoveAll(extractDir)
+		}
+	}()
 	if err := unzipArchive(zipPath, extractDir); err != nil {
 		return fmt.Errorf("unzip failed: %w", err)
 	}
@@ -96,23 +97,20 @@ func applyUpdateDarwin(zipPath string) error {
 		newAppPath = filepath.Join(extractDir, "WhatsApp.app")
 	}
 	if _, err := os.Stat(newAppPath); err != nil {
-		entries, _ := os.ReadDir(extractDir)
-		for _, e := range entries {
-			if strings.HasSuffix(e.Name(), ".app") {
-				newAppPath = filepath.Join(extractDir, e.Name())
-				break
-			}
-		}
+		return fmt.Errorf("expected WhatsApp bundle missing")
 	}
-
-	if _, err := os.Stat(newAppPath); err != nil {
-		return fmt.Errorf("extracted app not found at %s", newAppPath)
+	if err := exec.Command("/usr/bin/codesign", "--verify", "--deep", "--strict", newAppPath).Run(); err != nil {
+		return fmt.Errorf("invalid update signature: %w", err)
+	}
+	identifier, err := exec.Command("/usr/bin/plutil", "-extract", "CFBundleIdentifier", "raw", filepath.Join(newAppPath, "Contents", "Info.plist")).Output()
+	if err != nil || strings.TrimSpace(string(identifier)) != "com.whatsapp.desk" {
+		return fmt.Errorf("unexpected update bundle identifier")
 	}
 
 	// Use a script with positional arguments instead of interpolating paths into
 	// shell source. App paths can contain spaces, quotes, $, or other shell
 	// metacharacters, and updates must not turn those paths into commands.
-	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("whatsapp_update_%d.sh", os.Getpid()))
+	scriptPath := filepath.Join(extractDir, fmt.Sprintf("whatsapp_update_%d.sh", os.Getpid()))
 	logPath := filepath.Join(os.TempDir(), "WhatsAppDesk-update.log")
 	script := `#!/bin/sh
 set -eu
@@ -137,6 +135,10 @@ trap 'rm -f "$script_path"' EXIT
     sleep 0.1
     waited=$((waited + 1))
   done
+  if kill -0 "$app_pid" 2>/dev/null; then
+    echo "Update cancelled: application is still running"
+    exit 1
+  fi
   mv "$old_app" "$backup_path"
   if ! /usr/bin/ditto "$new_app" "$old_app"; then
     rm -rf "$old_app"
@@ -144,8 +146,13 @@ trap 'rm -f "$script_path"' EXIT
     echo "WhatsApp Desk update failed while copying the new app." > "$log_path"
     exit 1
   fi
+  if ! /usr/bin/open "$old_app"; then
+    mv "$old_app" "$extract_dir/failed.app"
+    mv "$backup_path" "$old_app"
+    /usr/bin/open "$old_app"
+    exit 1
+  fi
   rm -rf "$backup_path" "$extract_dir" "$zip_path"
-  /usr/bin/open "$old_app"
 } >> "$log_path" 2>&1
 `
 	if err := os.WriteFile(scriptPath, []byte(script), 0700); err != nil {
@@ -158,6 +165,7 @@ trap 'rm -f "$script_path"' EXIT
 		return fmt.Errorf("failed to start restart script: %w", err)
 	}
 
+	started = true
 	// Quit through AppKit rather than killing the process outright. An abrupt
 	// exit skips WebKit's teardown, and the helper above now waits for this PID
 	// to disappear, so a clean quit both lets the session store close in order

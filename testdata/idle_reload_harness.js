@@ -68,6 +68,8 @@ function makeWindow(html) {
   if (!window.TextDecoder && typeof TextDecoder === 'function') window.TextDecoder = TextDecoder;
   patchLayout(window);
   window.eval(script);
+  window.__waSessionState = 'signed-in';
+  window.__waSessionStableSince = Date.now() - 61000;
   return window;
 }
 
@@ -122,6 +124,8 @@ withWindow(HEAD_LOADED, (window) => {
   setHidden(window, true);
   setOnline(window, true);
   check('hidden + idle + loaded allows', gate(window), true);
+  window.__waSessionStableSince = Date.now();
+  check('fresh login blocks recycle', gate(window), false);
 });
 
 // 4. Offline refuses: the reload would replace a working page with an error.

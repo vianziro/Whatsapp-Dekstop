@@ -1930,6 +1930,20 @@ private:
           cls, "userContentController:didReceiveScriptMessage:"_sel,
           (IMP)(+[](id self, SEL, id, id msg) {
             auto w = get_associated_webview(self);
+            auto frame = objc::msg_send<id>(msg, "frameInfo"_sel);
+            auto origin = objc::msg_send<id>(frame, "securityOrigin"_sel);
+            auto host = objc::msg_send<id>(origin, "host"_sel);
+            auto scheme = objc::msg_send<id>(origin, "protocol"_sel);
+            auto port = objc::msg_send<long>(origin, "port"_sel);
+            auto body = objc::msg_send<id>(msg, "body"_sel);
+            if (!w || objc::msg_send<id>(msg, "webView"_sel) != w->m_webview ||
+                !objc::msg_send<BOOL>(frame, "isMainFrame"_sel) ||
+                !objc::msg_send<BOOL>(host, "isEqualToString:"_sel, "web.whatsapp.com"_str) ||
+                !objc::msg_send<BOOL>(scheme, "isEqualToString:"_sel, "https"_str) ||
+                (port != 0 && port != 443) ||
+                !objc::msg_send<BOOL>(body, "isKindOfClass:"_sel, "NSString"_cls)) {
+              return;
+            }
             w->on_message(objc::msg_send<const char *>(
                 objc::msg_send<id>(msg, "body"_sel), "UTF8String"_sel));
           }),

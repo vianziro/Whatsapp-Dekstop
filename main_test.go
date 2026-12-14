@@ -73,7 +73,7 @@ func TestDownloadInterceptorCoalescesDuplicateRequests(t *testing.T) {
 func TestExistingDownloadsAreDeduplicatedByContent(t *testing.T) {
 	script := getInitScript("test-agent")
 	for _, want := range []string{
-		"function saveBlobChunked(blob, filename)",
+		"function saveBlobChunked(blob, filename, preview)",
 		"window.finishChunkedDownloadNative(id)",
 	} {
 		if !strings.Contains(script, want) {
@@ -117,10 +117,20 @@ func TestFilePickerUploadsDoNotTriggerDocumentPreview(t *testing.T) {
 
 func TestExplicitDocumentDownloadsDoNotAutoOpenPreview(t *testing.T) {
 	script := getInitScript("test-agent")
-	if strings.Count(script, "captureDownload(href, name, false)") < 2 {
-		t.Fatal("explicit document download paths must disable auto-preview")
+	// Both download-anchor paths decide through startAnchorDownload: an
+	// explicit Download gesture only saves, while opening a document from its
+	// bubble previews it. WhatsApp Web delivers an opened document through the
+	// same anchor, so hard-coding "save only" here meant documents were saved
+	// but never previewed.
+	if strings.Count(script, "startAnchorDownload(href, name, '") != 2 {
+		t.Fatal("both download-anchor hooks must go through startAnchorDownload")
+	}
+	if strings.Contains(script, "captureDownload(href, name, false)") {
+		t.Fatal("a download-anchor hook hard-codes save-only again; opened documents would never be previewed")
 	}
 	for _, want := range []string{
+		"return isDocumentFileName(name) && bubbleIntentFor(name) && !isRecentExplicitDownload();",
+		"captureDownload(href, name, opens);",
 		"var lastExplicitDownloadAt = 0",
 		"function isRecentExplicitDownload()",
 		"!isRecentExplicitDownload()",
@@ -1463,7 +1473,10 @@ func TestIdleMemoryReloadAsksThePageFirst(t *testing.T) {
 	native := string(source)
 
 	ask := strings.Index(native, "return String(window.waIdleReloadRefusalReason() || '')")
-	reload := strings.Index(native, "[wv reload]")
+	reload := strings.Index(native, "if (waDeskIdleRecycleBrowser())")
+	if strings.Contains(strings.SplitN(native, "static void startIdleMemoryReloadWatcher(void) {", 2)[0], "[wv reload];") {
+		t.Fatal("a rejected profile switch must not fall through to an unguarded reload")
+	}
 	if ask < 0 {
 		t.Fatal("the native watcher must ask the page for permission before reloading")
 	}
@@ -1534,7 +1547,7 @@ func TestAttachmentDownloadsUseBoundedNativeChunks(t *testing.T) {
 	}
 	page := string(source)
 	for _, required := range []string{
-		"function saveBlobChunked(blob, filename)",
+		"function saveBlobChunked(blob, filename, preview)",
 		"blob.slice(offset, Math.min(offset + chunkSize, blob.size)).arrayBuffer()",
 		"window.appendDownloadChunkNative(id, btoa(binary))",
 		"window.finishChunkedDownloadNative(id)",
@@ -1616,5 +1629,50 @@ func TestIdleReloadHiddenMeansOffScreenNotUnfocused(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("idleReloadWindowIsHidden must still consider %s", want)
 		}
+	}
+}
+
+func TestResolveDownloadFilenamePrefersExplicitFilenameOverStaleDoc(t *testing.T) {
+	script := getInitScript("test-agent")
+	start := strings.Index(script, "function resolveDownloadFilename(")
+	if start < 0 {
+		t.Fatal("resolveDownloadFilename missing from init script")
+	}
+	end := strings.Index(script[start:], "function dismissStuckViewer(")
+	if end < 0 {
+		t.Fatal("could not locate end of resolveDownloadFilename")
+	}
+	fn := script[start : start+end]
+	if !strings.Contains(fn, "[filenameFromContentDisposition(contentDisposition), filename, fallbackDoc]") {
+		t.Fatalf("resolveDownloadFilename must prefer explicit filename over stale lastClickedDocName; got:\n%s", fn)
+	}
+	if !strings.Contains(fn, "isRecentPDFIntent() ? lastClickedDocName : ''") {
+		t.Fatalf("resolveDownloadFilename must only fall back to lastClickedDocName when intent is recent; got:\n%s", fn)
+	}
+}
+
+func TestPreviewDoesNotForceSaveToDisk(t *testing.T) {
+	script := getInitScript("test-agent")
+	start := strings.Index(script, "URL.createObjectURL = function(blob)")
+	if start < 0 {
+		t.Fatal("URL.createObjectURL hook missing")
+	}
+	end := strings.Index(script[start:], "function handleBlobDocumentPreview(")
+	if end < 0 {
+		t.Fatal("handleBlobDocumentPreview missing")
+	}
+	hook := script[start : start+end]
+	if strings.Contains(hook, "saveDownloadedFileNative(") {
+		t.Fatal("URL.createObjectURL preview path must not force-save to disk before opening preview")
+	}
+	if !strings.Contains(script, "function showInAppDocModal(filename, blobUrl, savedPath, dataUri, ownedBlobUrl, rawBlob)") {
+		t.Fatal("showInAppDocModal must accept rawBlob for on-demand Download")
+	}
+}
+
+func TestInitScriptRejectsSubframes(t *testing.T) {
+	script := getInitScript("test-agent")
+	if !strings.Contains(script, "if (window.top !== window) return;") {
+		t.Fatal("getInitScript must guard against running inside subframes")
 	}
 }

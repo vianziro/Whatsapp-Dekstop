@@ -9,6 +9,7 @@ package main
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 #import <PDFKit/PDFKit.h>
+#import <objc/runtime.h>
 #import <UserNotifications/UserNotifications.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Network/Network.h>
@@ -351,6 +352,7 @@ static void startIdleMemoryReloadWatcher(void);
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     if (self.window) {
+        if (self.window.isMiniaturized) [self.window deminiaturize:nil];
         [self.window makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
     }
@@ -367,8 +369,15 @@ static void startIdleMemoryReloadWatcher(void);
  didReceiveNotificationResponse:(UNNotificationResponse *)response
           withCompletionHandler:(void (^)(void))completionHandler {
     if (self.window) {
+        if (self.window.isMiniaturized) [self.window deminiaturize:nil];
         [self.window makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
+    }
+    NSString *token = response.notification.request.content.userInfo[@"deskToken"];
+    if (token.length && token.length <= 64 &&
+        [token rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound) {
+        NSString *script = [NSString stringWithFormat:@"window.waActivateNotice && window.waActivateNotice('%@')", token];
+        [g_mainWebView evaluateJavaScript:script completionHandler:nil];
     }
     completionHandler();
 }
@@ -382,7 +391,7 @@ static BOOL nativeMacNotificationsAvailable(void) {
     return bundle.bundleURL != nil && bundle.bundleIdentifier.length > 0;
 }
 
-static void postNativeMacNotification(const char* titleStr, const char* bodyStr) {
+static void postNativeMacNotification(const char* titleStr, const char* bodyStr, int muted, const char* token) {
     @autoreleasepool {
         if (!nativeMacNotificationsAvailable()) return;
         UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
@@ -394,12 +403,32 @@ static void postNativeMacNotification(const char* titleStr, const char* bodyStr)
         if (bodyStr && strlen(bodyStr) > 0) {
             content.body = [NSString stringWithUTF8String:bodyStr];
         }
-        content.sound = [UNNotificationSound defaultSound];
+        if (token && *token) content.userInfo = @{@"deskToken": [NSString stringWithUTF8String:token]};
+        if (!muted) content.sound = [UNNotificationSound defaultSound];
         UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[[NSUUID UUID] UUIDString]
                                                                                 content:content
                                                                                 trigger:nil];
-        [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:nil];
+        [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request withCompletionHandler:^(NSError *error) {
+            if (error) NSLog(@"WhatsApp Desk notification error: %ld", (long)error.code);
+        }];
+        [content release];
     }
+}
+
+static void refreshNotificationPermission(void) {
+    if (!nativeMacNotificationsAvailable()) return;
+    WKWebView *requestingView = g_mainWebView;
+    [[UNUserNotificationCenter currentNotificationCenter] getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+        NSString *status = @"Not requested";
+        if (settings.authorizationStatus == UNAuthorizationStatusDenied) status = @"Blocked in System Settings";
+        else if (settings.authorizationStatus == UNAuthorizationStatusAuthorized)
+            status = settings.alertStyle == UNAlertStyleNone ? @"Banners off in System Settings" : @"Allowed";
+        else if (settings.authorizationStatus == UNAuthorizationStatusProvisional) status = @"Delivered quietly";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *script = [NSString stringWithFormat:@"window.waNotificationStatus && window.waNotificationStatus('%@')", status];
+            if (requestingView == g_mainWebView) [requestingView evaluateJavaScript:script completionHandler:nil];
+        });
+    }];
 }
 
 static void requestNativeMacNotificationAuthorization(void) {
@@ -458,6 +487,42 @@ static NSWindow* g_mainWindow = nil;
 
 static WKWebView* findWKWebView(NSView* view);
 
+// One delegate per view. Pending retries expire on navigation or account change.
+@interface DeskRecovery : NSObject <WKNavigationDelegate>
+@property(nonatomic) NSUInteger generation;
+@property(nonatomic) NSUInteger failures;
+@property(nonatomic) NSTimeInterval lastCrash;
+@end
+@implementation DeskRecovery
+- (void)webView:(WKWebView*)view didStartProvisionalNavigation:(WKNavigation*)navigation {
+    self.generation++;
+}
+- (void)webView:(WKWebView*)view didFinishNavigation:(WKNavigation*)navigation {
+    self.generation++;
+    self.failures = 0;
+}
+- (void)webView:(WKWebView*)view didFailProvisionalNavigation:(WKNavigation*)navigation withError:(NSError*)error {
+    if (view != g_mainWebView || view.URL || ![error.domain isEqualToString:NSURLErrorDomain]) return;
+    if (error.code != NSURLErrorNotConnectedToInternet && error.code != NSURLErrorTimedOut &&
+        error.code != NSURLErrorCannotFindHost && error.code != NSURLErrorNetworkConnectionLost) return;
+    if (self.failures >= 5) return;
+    NSUInteger generation = ++self.generation;
+    NSUInteger delay = 2 << self.failures++;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (view == g_mainWebView && generation == self.generation && !view.loading && !view.URL)
+            [view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://web.whatsapp.com/"]]];
+    });
+}
+- (void)webViewWebContentProcessDidTerminate:(WKWebView*)view {
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (view != g_mainWebView || (self.lastCrash && now - self.lastCrash < 60)) return;
+    self.lastCrash = now;
+    self.generation++;
+    NSLog(@"WhatsApp Desk: recovering terminated renderer");
+    [view reload];
+}
+@end
+
 static void setWKWebViewUserAgentAndMedia(void* nsWindowPtr, const char* uaStr) {
     @autoreleasepool {
         configureWebKitMemoryLimits();
@@ -472,6 +537,12 @@ static void setWKWebViewUserAgentAndMedia(void* nsWindowPtr, const char* uaStr) 
             g_mainWebView = wv;
             // Before the first navigation of this (possibly brand-new, after an
             // account swap) view, so WhatsApp's connections use the proxy.
+            if (!wv.navigationDelegate) {
+                DeskRecovery *recovery = [[DeskRecovery alloc] init];
+                objc_setAssociatedObject(wv, @selector(webViewWebContentProcessDidTerminate:), recovery, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                wv.navigationDelegate = recovery;
+                [recovery release];
+            }
             applyProxyToWebView(wv);
             [wv setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
             NSString* ua = [NSString stringWithUTF8String:uaStr];
@@ -790,7 +861,7 @@ static void logIdleReloadEvent(NSString* message) {
         NSString* dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/WhatsAppDesk"];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
         NSString* path = [dir stringByAppendingPathComponent:@"wa_idle_reload.log"];
-        NSDateFormatter* formatter = [[NSDateFormatter alloc] init];
+        NSDateFormatter* formatter = [[[NSDateFormatter alloc] init] autorelease];
         [formatter setDateFormat:@"yyyy-MM-dd HH:mm:ss"];
         NSString* line = [NSString stringWithFormat:@"[%@] %@\n", [formatter stringFromDate:[NSDate date]], message];
         NSData* data = [line dataUsingEncoding:NSUTF8StringEncoding];
@@ -848,6 +919,7 @@ static void idleMemoryReloadTick(void) {
     // be acted on without knowing which one tripped.
     [wv evaluateJavaScript:@"(function(){ try { if (typeof window.waIdleReloadRefusalReason === 'function') return String(window.waIdleReloadRefusalReason() || ''); return (typeof window.waIdleReloadAllowed === 'function' && window.waIdleReloadAllowed()) ? '' : 'the page has no idle-reload gate'; } catch (e) { return 'the page gate threw: ' + e; } })()"
          completionHandler:^(id result, NSError *error) {
+        if (!error && ![result isKindOfClass:[NSString class]]) return;
         NSString* refusal = error ? error.localizedDescription : [result description];
         if (refusal && [refusal length] > 0) {
             if (!g_idleReloadRefusalLogged) {
@@ -863,19 +935,15 @@ static void idleMemoryReloadTick(void) {
         // Next main-queue turn, not inline: this handler belongs to the very
         // view the swap is about to retire.
         dispatch_async(dispatch_get_main_queue(), ^{
-            // A fresh view gets a fresh WebContent process, so the memory the
-            // old page dirtied goes back to the system. [wv reload] reloads in
-            // the SAME process and gives back very little; it stays only as
-            // the fallback when the swap is unavailable (e.g. an account
-            // switch is settling).
+            if (!g_idleReloadEnabled || !idleReloadWindowIsHidden() || wv != appWebView() ||
+                !g_idleReloadHiddenSince || [NSDate timeIntervalSinceReferenceDate] - g_idleReloadHiddenSince < delay) return;
             if (waDeskIdleRecycleBrowser()) {
                 NSLog(@"[WhatsApp Desk] idle memory reload: page process recycled after %.0f min off screen", hiddenFor);
                 logIdleReloadEvent([NSString stringWithFormat:@"recycling the page process after %.0f min hidden", hiddenFor]);
                 return;
             }
-            NSLog(@"[WhatsApp Desk] idle memory reload: page reloaded after %.0f min off screen", hiddenFor);
-            logIdleReloadEvent([NSString stringWithFormat:@"reloading in place after %.0f min hidden (process swap unavailable)", hiddenFor]);
-            [wv reload];
+            // A rejected swap can mean the account changed while the page gate ran.
+            logIdleReloadEvent(@"recycle skipped: browser or profile unavailable");
         });
     }];
 }
@@ -995,7 +1063,7 @@ static BOOL showNativePDFPreview(const char* pathStr) {
             // PDFView. Repeated rebuilds on the same path were what made a
             // re-triggered preview look like it was looping.
             if ([g_pdfPreviewWindow isVisible] &&
-                [[g_pdfPreviewWindow title] isEqualToString:[path lastPathComponent]]) {
+                [[g_pdfPreviewWindow representedURL] isEqual:url]) {
                 [g_pdfPreviewWindow makeKeyAndOrderFront:nil];
                 [NSApp activateIgnoringOtherApps:YES];
 #if !__has_feature(objc_arc)
@@ -1019,6 +1087,7 @@ static BOOL showNativePDFPreview(const char* pathStr) {
             [pdfView release];
             [document release];
 #endif
+            [g_pdfPreviewWindow setRepresentedURL:url];
             [g_pdfPreviewWindow setTitle:[path lastPathComponent]];
             [g_pdfPreviewWindow makeKeyAndOrderFront:nil];
             [NSApp activateIgnoringOtherApps:YES];
@@ -1600,12 +1669,25 @@ func unloadLaunchAgent(plistPath string) error {
 	return exec.Command("/bin/launchctl", "bootout", launchAgentDomain(), plistPath).Run()
 }
 
-func showNativeNotification(title, message string) {
+func showNativeNotification(title, message, token string) {
+	settings := loadSettings()
+	if !settings.NotificationsEnabled {
+		return
+	}
+	var muted C.int
+	if settings.MuteNotificationSound {
+		muted = 1
+	}
+	if settings.HideNotificationText {
+		title, message = "WhatsApp Desk", "New notification"
+	}
 	cTitle := C.CString(title)
 	defer C.free(unsafe.Pointer(cTitle))
 	cMsg := C.CString(message)
 	defer C.free(unsafe.Pointer(cMsg))
-	C.postNativeMacNotification(cTitle, cMsg)
+	cToken := C.CString(token)
+	defer C.free(unsafe.Pointer(cToken))
+	C.postNativeMacNotification(cTitle, cMsg, muted, cToken)
 }
 
 // applyIdleReloadSetting mirrors the IdleMemoryReload preference into the
@@ -1746,7 +1828,24 @@ func runApp() {
 
 		// 6. Bind native notification bridge
 		_ = w.Bind("sendNativeNotification", func(title, body string) {
-			go func() { showNativeNotification(labelNotificationTitle(title), body) }()
+			go func() { showNativeNotification(labelNotificationTitle(title), body, "") }()
+		})
+		_ = w.Bind("sendChatNotificationNative", func(title, body, token string) {
+			if len(token) > 64 {
+				return
+			}
+			go showNativeNotification(labelNotificationTitle(title), body, token)
+		})
+		_ = w.Bind("getNotificationOptionsNative", func() map[string]bool {
+			C.refreshNotificationPermission()
+			s := loadSettings()
+			return map[string]bool{"sound": !s.MuteNotificationSound, "preview": !s.HideNotificationText}
+		})
+		_ = w.Bind("setNotificationOptionsNative", func(sound, preview bool) bool {
+			s := loadSettings()
+			s.MuteNotificationSound = !sound
+			s.HideNotificationText = !preview
+			return saveSettings(s) == nil
 		})
 		_ = w.Bind("getNotificationsEnabledNative", getNotificationsEnabled)
 		_ = w.Bind("setNotificationsEnabledNative", setNotificationsEnabled)
@@ -1838,9 +1937,13 @@ func runApp() {
 			}
 			return path
 		})
+		_ = w.Bind("quickLookNative", quickLookDownload)
 		_ = w.Bind("beginChunkedDownloadNative", beginChunkedDownload)
 		_ = w.Bind("appendDownloadChunkNative", appendDownloadChunk)
-		_ = w.Bind("finishChunkedDownloadNative", finishChunkedDownload)
+		_ = w.Bind("finishChunkedDownloadNative", finishMacDownload)
+		_ = w.Bind("listRecentDownloadsNative", listDownloads)
+		_ = w.Bind("openRecentDownloadNative", openRecentDownload)
+		_ = w.Bind("clearDownloadHistoryNative", clearDownloads)
 		_ = w.Bind("abortChunkedDownloadNative", abortChunkedDownload)
 
 		// Why the last save did not go exactly as asked: the error, or a note
@@ -1848,6 +1951,9 @@ func runApp() {
 		_ = w.Bind("getLastDownloadIssueNative", getLastDownloadIssue)
 
 		_ = w.Bind("previewDocumentNative", func(filename, dataURI string) string {
+			if !quickLookSupported(filename) || len(dataURI) > 16<<20 {
+				return ""
+			}
 			path, err := previewDocument(filename, dataURI)
 			if err != nil {
 				return ""
@@ -2092,7 +2198,7 @@ func runApp() {
 		// account switch, and shares its lock and settle delay, so the two can
 		// never interleave or leave two parked engines alive.
 		setIdleRecycle(func() bool {
-			if switchRequested {
+			if switchRequested || len(previewSlots) > 0 {
 				return false
 			}
 			if !lastSwapAt.IsZero() && time.Since(lastSwapAt) < swapSettleDelay {
@@ -2104,11 +2210,16 @@ func runApp() {
 				return false
 			}
 			defer func() { <-switchMu }()
+			active, err := activeAccountProfileIdentifier()
+			if err != nil || active != os.Getenv("WA_DESK_PROFILE_UUID") {
+				noteSessionEvent("idle recycle cancelled: profile mismatch")
+				return false
+			}
 			if !swapBrowserToActiveAccount(w) {
 				return false
 			}
 			lastSwapAt = time.Now()
-			cacheDebugLog("idle reload: page moved to a fresh process")
+			noteSessionEvent("idle recycle completed")
 			debugLogProcessStats("after-idle-recycle")
 			return true
 		})

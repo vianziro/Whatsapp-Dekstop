@@ -29,7 +29,7 @@ type UIController interface {
 // builds override it with -ldflags "-X main.appVersion=X.Y.Z[.N]"; the literal
 // here is only the development fallback. UI strings must never hardcode a
 // version — they use the __WA_APP_VERSION__ placeholder replaced at runtime.
-var appVersion = "1.6.7"
+var appVersion = "1.6.8"
 
 const githubRepo = "vianziro/Whatsapp-Dekstop"
 
@@ -132,18 +132,12 @@ func findAssetForPlatform(release *GitHubRelease, goos, goarch string) *GitHubAs
 				}
 			}
 		}
-		for _, a := range release.Assets {
-			name := strings.ToLower(a.Name)
-			if strings.Contains(name, "macos") && strings.HasSuffix(name, ".zip") {
-				return &a
-			}
-		}
 	} else if goos == "windows" {
 		// Windows on ARM gets its native build when the release has one. The
 		// x64 build stays its fallback (Windows 11 on ARM runs x64 programs
 		// under emulation), so releases from before the ARM64 build keep
 		// updating it. An x64 machine must never receive the ARM64 build.
-		preferred := []string{"WhatsAppDesk.exe"}
+		preferred := []string{"WhatsAppDesk.exe", "WhatsApp.exe"}
 		if goarch == "arm64" {
 			preferred = []string{windowsArm64AssetName, "WhatsAppDesk.exe"}
 		}
@@ -152,12 +146,6 @@ func findAssetForPlatform(release *GitHubRelease, goos, goarch string) *GitHubAs
 				if strings.EqualFold(release.Assets[i].Name, name) {
 					return &release.Assets[i]
 				}
-			}
-		}
-		for _, a := range release.Assets {
-			name := strings.ToLower(a.Name)
-			if strings.HasSuffix(name, ".exe") && !strings.Contains(name, "setup") && !strings.Contains(name, "arm64") {
-				return &a
 			}
 		}
 	} else if goos == "linux" {
@@ -500,7 +488,7 @@ func updateAssetMissing(rawURL string) bool {
 		return false
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
 
 	return updateAssetMissingStatus(resp.StatusCode)
 }

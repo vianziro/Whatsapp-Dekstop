@@ -17,6 +17,14 @@ Version numbers are declared in exactly one place — `appVersion` in `updater.g
 
 ---
 
+## [1.6.8] - 2026-12-14
+
+### macOS stability and usability
+- Retry transient startup network failures and recover terminated WebKit renderers with a cooldown.
+- Protect active transfers, drafts, media and previews during idle recycling.
+- Search settings commands, check notification permissions, and control sound and message previews.
+- Preview supported attachments with Quick Look. Search or clear the last 50 downloads per account.
+
 ## [1.6.7] - 2026-11-04
 
 > Two-Account Reliability, Proxy Support, Stable macOS Signing and Security Hardening
