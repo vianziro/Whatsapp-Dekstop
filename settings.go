@@ -253,12 +253,10 @@ type AppSettings struct {
 	SpellCheckEnabled     bool   `json:"spell_check_enabled"`
 	SpellCheckLang        string `json:"spell_check_lang"`
 	BlurAvatars           bool   `json:"blur_avatars"`
-	// IdleMemoryReload lets macOS reload the page while the window has been
-	// hidden for a while, so WebKit's WebContent process hands back the media
-	// it has decoded. Measured 2026-09-30: that process holds ~2 GB on a
-	// long-lived session, and purging its memory cache reclaims only ~6% of it
-	// -- a page load is the only thing that returns the rest.
-	IdleMemoryReload bool `json:"idle_memory_reload"`
+	// Empty on older installs. The old default true now maps to balanced.
+	VisualMode       string `json:"visual_mode,omitempty"`
+	MemoryMode       string `json:"memory_mode,omitempty"`
+	IdleMemoryReload bool   `json:"idle_memory_reload"`
 	// Proxy routes all WhatsApp traffic through a SOCKS5 or HTTP proxy
 	// ("socks5://host:port" / "http://host:port"); empty means direct. It is
 	// applied when the web engine starts, so a change needs a restart (#84).
@@ -303,8 +301,7 @@ func loadSettings() *AppSettings {
 		Theme:                "dark",
 		SpellCheckEnabled:    true,
 		SpellCheckLang:       "auto",
-		// On by default: it only ever runs while the window is hidden, and the
-		// page gets the final say (see window.waIdleReloadAllowed).
+		// Legacy false records an explicit opt-out.
 		IdleMemoryReload: true,
 	}
 	data, err := os.ReadFile(getSettingsFilePath())
@@ -351,15 +348,32 @@ func setNotificationsEnabled(enabled bool) bool {
 	return s.NotificationsEnabled
 }
 
-func getIdleMemoryReload() bool {
-	return loadSettings().IdleMemoryReload
+func memoryMode(s *AppSettings) string {
+	switch s.MemoryMode {
+	case "performance", "balanced", "saver":
+		return s.MemoryMode
+	}
+	if !s.IdleMemoryReload {
+		return "performance"
+	}
+	return "balanced"
 }
 
-func setIdleMemoryReload(enabled bool) bool {
+func setMemoryMode(mode string) string {
 	s := loadSettings()
-	s.IdleMemoryReload = enabled
-	_ = saveSettings(s)
-	return s.IdleMemoryReload
+	switch mode {
+	case "performance", "balanced", "saver":
+		s.MemoryMode = mode
+		s.IdleMemoryReload = mode == "saver"
+		if saveSettings(s) != nil {
+			return memoryMode(loadSettings())
+		}
+	}
+	return memoryMode(s)
+}
+
+func getIdleMemoryReload() bool {
+	return memoryMode(loadSettings()) == "saver"
 }
 
 func saveTheme(theme string) string {

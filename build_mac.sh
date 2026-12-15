@@ -79,6 +79,19 @@ if [ -f "AppIcon.icns" ]; then
     cp "AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 fi
 
+# Keep SwiftUI outside the page and load it only when a menu item is selected.
+mkdir -p "$CONTENTS_DIR/Frameworks"
+panel_tmp="$(mktemp -d)"
+trap 'rm -rf "$panel_tmp"' EXIT
+for arch in arm64 x86_64; do
+    xcrun swiftc -O -emit-library -module-name DeskPanel -target "$arch-apple-macos12.0" \
+        -Xlinker -install_name -Xlinker @rpath/DeskPanel.dylib \
+        macos/DeskPanel.swift -o "$panel_tmp/$arch.dylib"
+done
+lipo -create "$panel_tmp/arm64.dylib" "$panel_tmp/x86_64.dylib" -output "$CONTENTS_DIR/Frameworks/DeskPanel.dylib"
+for arch in arm64 x86_64; do
+    nm -arch "$arch" -gU "$CONTENTS_DIR/Frameworks/DeskPanel.dylib" | grep -q " T _deskShowPanel$" || { echo "Missing SwiftUI entry point for $arch"; exit 1; }
+done
 cp "${BINARY_NAME}_mac" "${MACOS_DIR}/${BINARY_NAME}"
 chmod +x "${MACOS_DIR}/${BINARY_NAME}"
 

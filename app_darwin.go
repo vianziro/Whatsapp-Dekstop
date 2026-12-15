@@ -4,7 +4,7 @@ package main
 
 /*
 #cgo darwin CFLAGS: -x objective-c
-#cgo darwin LDFLAGS: -framework Cocoa -framework WebKit -framework PDFKit -framework UserNotifications -framework AVFoundation -framework Network
+#cgo darwin LDFLAGS: -framework IOKit -framework Cocoa -framework WebKit -framework PDFKit -framework UserNotifications -framework AVFoundation -framework Network
 
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
@@ -14,6 +14,26 @@ package main
 #import <AVFoundation/AVFoundation.h>
 #import <Network/Network.h>
 #include <dlfcn.h>
+#include <IOKit/ps/IOPowerSources.h>
+#include <IOKit/ps/IOPSKeys.h>
+extern char *deskPanelAction(char *);
+typedef void (*DeskShowPanel)(char *(*)(char *), int);
+static void showMacPanel(int downloads) {
+    static DeskShowPanel show = NULL;
+    if (downloads < 0 && !show) return;
+    if (!show) {
+        NSString *path = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"DeskPanel.dylib"];
+        void *handle = path ? dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL) : NULL;
+        if (handle) show = (DeskShowPanel)dlsym(handle, "deskShowPanel");
+    }
+    if (show) show(deskPanelAction, downloads);
+    else {
+        NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+        alert.messageText = @"Mac settings unavailable";
+        alert.informativeText = @"Use Control Center or reinstall the complete app bundle.";
+        [alert runModal];
+    }
+}
 
 // ---- Proxy (#84) ----------------------------------------------------------
 // Go stores the saved proxy here before a WebView is created or swapped;
@@ -149,11 +169,11 @@ static void configureWebKitMemoryLimits(void) {
 
 // Disk cache budget. WebKit's NetworkCache (the one WKWebView actually uses)
 // grows unbounded on disk; measure it and wipe it when it exceeds the cap.
-// 512 MB of HTTP cache keeps media previews snappy while guaranteeing the cache
+// 1024 MB of HTTP cache keeps media previews snappy while guaranteeing the cache
 // can never balloon unnoticed for months. It bounds the cache only: the session
 // store is never counted here and never deleted, because losing it costs the
 // user a re-pair rather than a re-download.
-static const long long kWhatsAppDeskCacheCapBytes = 512LL * 1024 * 1024;
+static const long long kWhatsAppDeskCacheCapBytes = 1024LL * 1024 * 1024;
 
 // enumeratorAtURL (not enumeratorAtPath): the path-based enumerator's
 // nextObject returns NSString paths, and a previous version treated those as
@@ -310,12 +330,10 @@ static void startIdleMemoryReloadWatcher(void);
 @implementation WhatsAppWindowDelegate
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     [sender orderOut:nil];
-    purgeWebKitMemory();
     idleMemoryReloadWindowVisibilityChanged();
     return NO;
 }
 - (void)windowDidMiniaturize:(NSNotification *)notification {
-    purgeWebKitMemory();
     idleMemoryReloadWindowVisibilityChanged();
 }
 - (void)windowDidDeminiaturize:(NSNotification *)notification {
@@ -768,6 +786,30 @@ static void showAppWindow(void) {
     [NSApp activateIgnoringOtherApps:YES];
 }
 
+static int onBattery(void) {
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    if (!info) return 0;
+    CFStringRef source = IOPSGetProvidingPowerSourceType(info);
+    int battery = source && CFEqual(source, CFSTR(kIOPSBatteryPowerValue));
+    CFRelease(info);
+    return battery;
+}
+static void notifyVisualMode(void *context) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [appWebView() evaluateJavaScript:@"window.dispatchEvent(new Event('wa-power-change')); void 0" completionHandler:nil];
+    });
+}
+static void watchPower(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CFRunLoopSourceRef source = IOPSNotificationCreateRunLoopSource(notifyVisualMode, NULL);
+        if (source) {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+            CFRelease(source);
+        }
+    });
+}
+
 static void evaluateAppJavaScript(NSString* script) {
     dispatch_async(dispatch_get_main_queue(), ^{
         showAppWindow();
@@ -821,10 +863,32 @@ static NSTimeInterval g_idleReloadHiddenSince = 0;
 static NSTimeInterval g_idleReloadLastAt = 0;
 // Mirrors the IdleMemoryReload setting. C cannot call back into Go, so Go
 // pushes the value here whenever it loads or changes it.
-static BOOL g_idleReloadEnabled = YES;
+static BOOL g_idleReloadEnabled = NO;
+static BOOL g_performanceMode = NO;
+static dispatch_source_t g_pressureWatcher;
+
+static BOOL idleReloadWindowIsHidden(void);
+static void watchMemoryPressure(void) {
+    if (g_pressureWatcher) return;
+    g_pressureWatcher = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_main_queue());
+    if (!g_pressureWatcher) return;
+    dispatch_source_set_event_handler(g_pressureWatcher, ^{
+        unsigned long pressure = dispatch_source_get_data(g_pressureWatcher);
+        if (pressure & DISPATCH_MEMORYPRESSURE_CRITICAL ||
+            (!g_performanceMode && idleReloadWindowIsHidden())) purgeWebKitMemory();
+    });
+    dispatch_resume(g_pressureWatcher);
+}
 
 static void setIdleReloadEnabled(int on) {
-    g_idleReloadEnabled = on ? YES : NO;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ setIdleReloadEnabled(on); });
+        return;
+    }
+    g_performanceMode = on < 0;
+    g_idleReloadEnabled = on > 0;
+    watchMemoryPressure();
     if (!g_idleReloadEnabled) {
         g_idleReloadHiddenSince = 0;
         g_idleReloadLastAt = 0;
@@ -881,8 +945,14 @@ static void logIdleReloadEvent(NSString* message) {
 // A page refusal is worth recording once per hidden period, not once per tick.
 static BOOL g_idleReloadRefusalLogged = NO;
 
+// Covering a window may justify cache trimming under pressure, never recycling.
+static BOOL idleReloadEligible(void) {
+    return g_idleReloadEnabled && g_mainWindow && idleReloadWindowIsHidden() &&
+        (g_mainWindow.isMiniaturized || !g_mainWindow.visible || NSApp.hidden);
+}
+
 static void idleMemoryReloadWindowVisibilityChanged(void) {
-    if (idleReloadWindowIsHidden()) {
+    if (idleReloadEligible()) {
         if (g_idleReloadHiddenSince == 0) {
             g_idleReloadHiddenSince = [NSDate timeIntervalSinceReferenceDate];
         }
@@ -894,7 +964,7 @@ static void idleMemoryReloadWindowVisibilityChanged(void) {
 
 static void idleMemoryReloadTick(void) {
     if (!g_idleReloadEnabled) return;
-    if (!idleReloadWindowIsHidden()) {
+    if (!idleReloadEligible()) {
         g_idleReloadHiddenSince = 0;
         g_idleReloadRefusalLogged = NO;
         return;
@@ -929,13 +999,13 @@ static void idleMemoryReloadTick(void) {
             return;
         }
         // The user may have come back while the question was in flight.
-        if (!idleReloadWindowIsHidden()) return;
+        if (!idleReloadEligible()) return;
         g_idleReloadLastAt = [NSDate timeIntervalSinceReferenceDate];
         NSTimeInterval hiddenFor = (g_idleReloadLastAt - g_idleReloadHiddenSince) / 60.0;
         // Next main-queue turn, not inline: this handler belongs to the very
         // view the swap is about to retire.
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!g_idleReloadEnabled || !idleReloadWindowIsHidden() || wv != appWebView() ||
+            if (!g_idleReloadEnabled || !idleReloadEligible() || wv != appWebView() ||
                 !g_idleReloadHiddenSince || [NSDate timeIntervalSinceReferenceDate] - g_idleReloadHiddenSince < delay) return;
             if (waDeskIdleRecycleBrowser()) {
                 NSLog(@"[WhatsApp Desk] idle memory reload: page process recycled after %.0f min off screen", hiddenFor);
@@ -1001,7 +1071,6 @@ static void startIdleMemoryReloadWatcher(void) {
         [pdfView setDocument:nil];
     }
     [window setContentView:nil];
-    purgeWebKitMemory();
     evaluateAppJavaScript(@"if (window.closeDocumentViewerAfterNativePreview) { window.closeDocumentViewerAfterNativePreview(); }");
 }
 @end
@@ -1150,6 +1219,8 @@ static void setNativeWindowTheme(void* nsWindowPtr, const char* themeStr) {
         evaluateAppJavaScript(@"if (window.openChatByNumber) { window.openChatByNumber(); }");
     });
 }
+- (void)menuMacSettings:(id)sender { showMacPanel(0); }
+- (void)menuDownloadHistory:(id)sender { showMacPanel(1); }
 - (void)menuSettings:(id)sender {
     evaluateAppJavaScript(@"if (window.showSettingsModal) { window.showSettingsModal(); }");
 }
@@ -1267,7 +1338,7 @@ static void setupStatusItem(void) {
         NSMenuItem* openItem = [trayMenu addItemWithTitle:@"Show Window" action:@selector(menuShowApp:) keyEquivalent:@""];
         [openItem setTarget:g_menuBridge];
 
-        NSMenuItem* settingsItem = [trayMenu addItemWithTitle:@"Control Center & Settings..." action:@selector(menuSettings:) keyEquivalent:@","];
+        NSMenuItem* settingsItem = [trayMenu addItemWithTitle:@"Control Center & Settings..." action:@selector(menuSettings:) keyEquivalent:@""];
         [settingsItem setTarget:g_menuBridge];
 
         [trayMenu addItem:[NSMenuItem separatorItem]];
@@ -1333,7 +1404,9 @@ static void setupMacOSMenuBar(void) {
         // NOTE: no key equivalents here on purpose. Every shortcut is owned
         // by the page script (with toast feedback); a native equivalent for
         // the same keys would fire the action TWICE (menu + page).
-        NSMenuItem* settingsItem = [appMenu addItemWithTitle:@"Settings..." action:@selector(menuSettings:) keyEquivalent:@""];
+        [[appMenu addItemWithTitle:@"Mac Settings…" action:@selector(menuMacSettings:) keyEquivalent:@","] setTarget:g_menuBridge];
+        [[appMenu addItemWithTitle:@"Recent Downloads…" action:@selector(menuDownloadHistory:) keyEquivalent:@"j"] setTarget:g_menuBridge];
+        NSMenuItem* settingsItem = [appMenu addItemWithTitle:@"Control Center..." action:@selector(menuSettings:) keyEquivalent:@""];
         [settingsItem setTarget:g_menuBridge];
 
         NSMenuItem* updateItem = [appMenu addItemWithTitle:@"Check for Updates..." action:@selector(menuCheckUpdates:) keyEquivalent:@""];
@@ -1413,7 +1486,7 @@ static void setupMacOSMenuBar(void) {
         NSMenuItem* menuCheckUpdates = [controlsMenu addItemWithTitle:@"Check for Updates..." action:@selector(menuCheckUpdates:) keyEquivalent:@""];
         [menuCheckUpdates setTarget:g_menuBridge];
 
-        NSMenuItem* menuSettingsDialog = [controlsMenu addItemWithTitle:@"Settings / Control Center..." action:@selector(menuSettings:) keyEquivalent:@","];
+        NSMenuItem* menuSettingsDialog = [controlsMenu addItemWithTitle:@"Settings / Control Center..." action:@selector(menuSettings:) keyEquivalent:@""];
         [menuSettingsDialog setTarget:g_menuBridge];
 
         [controlsMenuItem setSubmenu:controlsMenu];
@@ -1690,15 +1763,17 @@ func showNativeNotification(title, message, token string) {
 	C.postNativeMacNotification(cTitle, cMsg, muted, cToken)
 }
 
-// applyIdleReloadSetting mirrors the IdleMemoryReload preference into the
-// Objective-C watcher. C code cannot call back into Go, so the setting is
-// pushed across whenever it is loaded or changed rather than read on demand.
-func applyIdleReloadSetting(enabled bool) {
-	if enabled {
+func refreshVisualMode() { C.notifyVisualMode(nil) }
+
+func applyMemoryMode(mode string) {
+	switch mode {
+	case "saver":
 		C.setIdleReloadEnabled(1)
-		return
+	case "performance":
+		C.setIdleReloadEnabled(-1)
+	default:
+		C.setIdleReloadEnabled(0)
 	}
-	C.setIdleReloadEnabled(0)
 }
 
 func runApp() {
@@ -1721,7 +1796,7 @@ func runApp() {
 	// and the service-worker registration open, so the mid-session check only
 	// reports (see enforceDiskCacheCap in the C block above).
 	if purged := C.whatsappDeskPurgeDiskCacheBeforeLaunch(); purged > 0 {
-		cacheDebugLog("cache startup: purged %.0f MB (>512 MB cap) before the engine started",
+		cacheDebugLog("cache startup: purged %.0f MB (>1024 MB cap) before the engine started",
 			float64(purged)/1024/1024)
 	}
 
@@ -1853,20 +1928,17 @@ func runApp() {
 		_ = w.Bind("releaseMemoryNative", func() {
 			C.triggerNativeMemoryPurge()
 			debugLogProcessStats("release-memory")
-			if debugEnabled() {
-				cacheDebugLog("cache disk total: %.0f MB", float64(C.whatsappDeskDiskCacheBytesSync())/1024/1024)
-			}
 		})
 
-		// Idle memory reload. The renderer keeps ~2 GB of decoded media alive and
-		// purging its memory cache reclaims only ~6% of that, so the native side
-		// reloads the page once the window has been off screen for a while. Go
-		// owns the preference, C owns the timing (startIdleMemoryReloadWatcher).
-		applyIdleReloadSetting(getIdleMemoryReload())
-		_ = w.Bind("getIdleMemoryReloadNative", getIdleMemoryReload)
-		_ = w.Bind("setIdleMemoryReloadNative", func(on bool) bool {
-			saved := setIdleMemoryReload(on)
-			applyIdleReloadSetting(saved)
+		C.watchPower()
+		_ = w.Bind("lightVisualsNative", func() bool {
+			return lightVisuals(loadSettings().VisualMode, C.onBattery() != 0)
+		})
+		applyMemoryMode(memoryMode(loadSettings()))
+		_ = w.Bind("getMemoryModeNative", func() string { return memoryMode(loadSettings()) })
+		_ = w.Bind("setMemoryModeNative", func(mode string) string {
+			saved := setMemoryMode(mode)
+			applyMemoryMode(saved)
 			return saved
 		})
 
@@ -2143,6 +2215,7 @@ func runApp() {
 			// be released, and webview_return() for this call still targets it.
 			w.Dispatch(func() {
 				defer func() { <-switchMu }()
+				C.showMacPanel(-1)
 				if swapBrowserToActiveAccount(w) {
 					return
 				}

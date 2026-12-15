@@ -898,10 +898,13 @@ func TestClosingNativePDFReleasesRenderedDocument(t *testing.T) {
 		t.Fatal("PDF preview close handler is incomplete")
 	}
 	handler := content[start : start+end]
+	if strings.Contains(handler, "purgeWebKitMemory()") {
+		t.Fatal("closing a PDF must preserve unrelated chat resources")
+	}
 	for _, want := range []string{
 		"[pdfView setDocument:nil]",
 		"[window setContentView:nil]",
-		"purgeWebKitMemory()",
+		"closeDocumentViewerAfterNativePreview",
 	} {
 		if !strings.Contains(handler, want) {
 			t.Errorf("PDF close handler must release rendered memory via %q", want)
@@ -1501,7 +1504,7 @@ func TestIdleMemoryReloadAsksThePageFirst(t *testing.T) {
 		t.Fatal("the reload must be conditioned on the window being off screen")
 	}
 	// Settings must be able to switch the whole thing off.
-	if !strings.Contains(native, "getIdleMemoryReload") {
+	if !strings.Contains(native, "getMemoryModeNative") {
 		t.Fatal("the native watcher must honour the IdleMemoryReload setting")
 	}
 }

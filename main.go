@@ -149,6 +149,30 @@ func getInitScript(ua string) string {
 			return document.hidden === true || Date.now() < waBackgroundWorkBusyUntil;
 		}
 
+		waRunModule('mac-visuals', function() {
+			if (__WA_GOOS !== 'darwin' || window.top !== window) return;
+			var generation = 0;
+			function refresh() {
+				if (!window.lightVisualsNative || !document.head) return;
+				var current = ++generation;
+				window.lightVisualsNative().then(function(light) {
+					if (current !== generation) return;
+					var style = document.getElementById('wa-light-visuals');
+					if (!light) { if (style) style.remove(); return; }
+					if (style) return;
+					style = document.createElement('style');
+					style.id = 'wa-light-visuals';
+					style.textContent = '#main [data-asset-chat-background], #main [data-testid="conversation-background"], #main .copyable-area > [aria-hidden="true"][data-asset-chat-background] { background-image:none!important; -webkit-mask-image:none!important; mask-image:none!important; opacity:0!important }' +
+						'#pane-side [role="row"], #main .message-in, #main .message-out { transition:none!important; animation-duration:1ms!important }';
+					document.head.appendChild(style);
+				}).catch(function() {});
+			}
+			window.addEventListener('wa-power-change', refresh);
+			window.addEventListener('load', refresh, {once:true});
+			document.addEventListener('DOMContentLoaded', refresh, {once:true});
+			refresh();
+		});
+
 		// Emulate navigator.userAgentData (User-Agent Client Hints)
 		if (!navigator.userAgentData) {
 			Object.defineProperty(navigator, 'userAgentData', {
@@ -1974,6 +1998,7 @@ func getInitScript(ua string) string {
 				if (!document.hidden) return;
 				lastClickedDocName = '';
 				lastDocumentIntentAt = 0;
+				if (__WA_GOOS === 'darwin') return;
 				// Wait a bit longer than a quick alt-tab before trimming memory, so briefly
 				// switching windows doesn't repeatedly trigger native working-set trims.
 				releaseTimer = setTimeout(function() {
@@ -2059,6 +2084,7 @@ func getInitScript(ua string) string {
 					return '';
 				}
 			}
+			var readyReported = false;
 			function checkSessionState() {
 				var state = sessionState();
 				if (!state) {
@@ -2069,6 +2095,11 @@ func getInitScript(ua string) string {
 					if (state === 'signed-in' && !window.__waSessionStableSince) window.__waSessionStableSince = Date.now();
 					return;
 				}
+				if (state === 'signed-in' && !readyReported) {
+					readyReported = true;
+					readyObserver.disconnect();
+					waDiag('startup', 'chat-list-ready-ms=' + Math.round(performance.now()));
+				}
 				lastSessionState = state;
 				window.__waSessionState = state;
 				window.__waSessionStableSince = state === 'signed-in' ? Date.now() : 0;
@@ -2076,6 +2107,18 @@ func getInitScript(ua string) string {
 				report(state, state === 'signed-out' ? signedOutDetail() : '');
 			}
 			report('page-load', '');
+			// Bound startup observation and coalesce DOM changes into one check per frame.
+			var pendingReadyFrame = false;
+			var readyObserver = new MutationObserver(function() {
+				if (pendingReadyFrame || readyReported) return;
+				pendingReadyFrame = true;
+				requestAnimationFrame(function() {
+					pendingReadyFrame = false;
+					if (document.getElementById('pane-side')) checkSessionState();
+				});
+			});
+			readyObserver.observe(document, { childList: true, subtree: true });
+			setTimeout(function() { readyObserver.disconnect(); }, 30000);
 			setTimeout(checkSessionState, 1500);
 			var sessionTimer;
 			function monitorSession() {
@@ -4926,20 +4969,26 @@ func getInitScript(ua string) string {
 		waRunModule('saved-badges', function() {
 			var savedScanQueued = false;
 			var lastSavedScanAt = 0;
-			var savedCache = {};
-			var savedPending = {};
+			var savedCache = new Map();
+			var savedPending = Object.create(null);
+			function rememberSaved(name, exists) {
+				savedCache.delete(name);
+				if (savedCache.size >= 256) savedCache.delete(savedCache.keys().next().value);
+				savedCache.set(name, {exists: exists, until: Date.now() + (exists ? 60000 : 10000)});
+			}
 			var badgeStyle = 'display:inline-flex;align-items:center;gap:2px;margin-left:6px;padding:0 6px;border-radius:8px;' +
 				'font-size:10px;font-weight:600;line-height:14px;vertical-align:middle;background:rgba(6,174,116,.16);color:#06ae74;';
 
 			function fileExistsOnDisk(name) {
 				if (!name || !window.checkFileExistsNative) return Promise.resolve(false);
-				if (name in savedCache) return Promise.resolve(savedCache[name]);
+				var cached = savedCache.get(name);
+				if (cached && cached.until > Date.now()) return Promise.resolve(cached.exists);
 				// Coalesce concurrent lookups for the same name: repeated scans
 				// while a check is in flight must not spam the native binding.
 				if (savedPending[name]) return savedPending[name];
 				var p = window.checkFileExistsNative(name).then(function(exists) {
 					delete savedPending[name];
-					savedCache[name] = !!exists;
+					rememberSaved(name, !!exists);
 					return !!exists;
 				}).catch(function() {
 					delete savedPending[name];
@@ -4951,7 +5000,7 @@ func getInitScript(ua string) string {
 
 			// Called by the download path so a just-saved file badges instantly.
 			window.__waMarkSaved = function(name) {
-				if (name) savedCache[name] = true;
+				if (name) rememberSaved(name, true);
 			};
 
 			function findFileNameElement(el) {
@@ -5033,16 +5082,27 @@ func getInitScript(ua string) string {
 				return false;
 			}
 			var panelObserver = new MutationObserver(function(muts) {
-				if (panelMutationRelevant(muts)) scheduleScan();
+				if (!savedScanQueued && !shouldPauseBackgroundWork() && panelMutationRelevant(muts)) scheduleScan();
 			});
 			function watchRoot() {
+				if (document.hidden) return;
 				var root = document.body || document.documentElement || document;
 				if (root && root.nodeType) {
 					try { panelObserver.observe(root, { childList: true, subtree: true }); } catch (e) {}
 				}
 			}
-			watchRoot();
-			document.addEventListener('DOMContentLoaded', watchRoot, { once: true });
+			function startBadges() {
+				if (window.__waSessionState !== 'signed-in' && window.reportSessionStateNative) return;
+				window.removeEventListener('wa-session-change', startBadges);
+				document.addEventListener('visibilitychange', function() {
+					if (document.hidden) panelObserver.disconnect();
+					else { watchRoot(); scheduleScan(); }
+				});
+				watchRoot();
+				scheduleScan();
+			}
+			window.addEventListener('wa-session-change', startBadges);
+			startBadges();
 			document.addEventListener('click', function(e) {
 				// Rescan when the user opens the media/docs panel from the toolbar.
 				if (e.target && e.target.closest && e.target.closest('[data-testid="chat-menu"], [data-icon="default-image"], [data-icon="docs"], [data-icon="image"]')) {
@@ -5377,6 +5437,7 @@ func getInitScript(ua string) string {
 					});
 			});
 			function watchToolbarRoot() {
+				if (document.hidden) return;
 				// Prefer the header itself: the chat list churns constantly and
 				// never affects our button. Fall back to #side, then body, and
 				// narrow down to the header as soon as it exists.
@@ -5390,6 +5451,10 @@ func getInitScript(ua string) string {
 				}
 			}
 			watchToolbarRoot();
+			document.addEventListener('visibilitychange', function() {
+				if (document.hidden) toolbarObserver.disconnect();
+				else { watchToolbarRoot(); ensureSettingsEntryPoints(); }
+			});
 			document.addEventListener('DOMContentLoaded', watchToolbarRoot, { once: true });
 
 			// --- Minimalist WhatsApp Control Center Modal ---
@@ -5745,12 +5810,12 @@ func getInitScript(ua string) string {
 					'  <button id="wa-btn-hardref-modal" class="wa-card-btn" style="padding:6px 8px;border-radius:6px;font-size:11.5px;font-weight:500;cursor:pointer;border-width:1px;border-style:solid;text-align:center;">Clear cache</button>' +
 					'  <button id="wa-btn-onboard-modal" class="wa-card-btn" style="padding:6px 8px;border-radius:6px;font-size:11.5px;font-weight:500;cursor:pointer;border-width:1px;border-style:solid;text-align:center;">View welcome guide</button>' +
 					'</div>' +
-					// macOS only: the watcher that performs the reload is native.
-					(typeof window.getIdleMemoryReloadNative === 'function' ?
-						'<label style="display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;">' +
-						'  <input type="checkbox" id="wa-idle-memory-reload" style="width:14px;height:14px;accent-color:#00a884;cursor:pointer;margin:0;" />' +
-						'  <span class="wa-text-muted" style="font-size:11px;">Free memory while the window is hidden (reloads the page after 15 minutes off screen)</span>' +
-						'</label>' : '');
+					(typeof window.getMemoryModeNative === 'function' ?
+						'<label>Memory <select disabled id="wa-memory-mode">' +
+						'<option value="balanced">Balanced · trim under memory pressure</option>' +
+						'<option value="performance">Performance · trim only when critical</option>' +
+						'<option value="saver">Saver · reload after 15 min hidden or minimized when safe</option>' +
+						'</select></label>' : '');
 				modal.appendChild(actionsSection);
 
 				// Section 3b: Network proxy (#84). Only shown when the native side
@@ -6111,18 +6176,20 @@ func getInitScript(ua string) string {
 					document.getElementById('wa-proxy-save').onclick = saveProxy;
 					proxyInput.onkeydown = function(e) { if (e.key === 'Enter') { e.preventDefault(); saveProxy(); } };
 				}
-				var idleReloadBox = document.getElementById('wa-idle-memory-reload');
-				if (idleReloadBox) {
-					idleReloadBox.disabled = true;
-					Promise.resolve(window.getIdleMemoryReloadNative()).then(function(enabled) {
-						idleReloadBox.checked = !!enabled;
-						idleReloadBox.disabled = false;
-					});
-					idleReloadBox.onchange = function() {
-						if (window.setIdleMemoryReloadNative) window.setIdleMemoryReloadNative(idleReloadBox.checked);
-						showFloatingToast(idleReloadBox.checked ?
-							'🧠 Free memory while hidden: on' :
-							'🧠 Free memory while hidden: off');
+				var modeBox = document.getElementById('wa-memory-mode');
+				if (modeBox) {
+					function displayMode(mode) {
+						modeBox.value = mode;
+						modeBox.disabled = false;
+					}
+					window.getMemoryModeNative().then(displayMode).catch(function() { showFloatingToast('Could not read memory mode'); });
+					modeBox.onchange = function() {
+						var requested = modeBox.value;
+						modeBox.disabled = true;
+						window.setMemoryModeNative(requested).then(function(saved) {
+							displayMode(saved);
+							if (saved !== requested) showFloatingToast('Memory mode was not saved');
+						}).catch(function() { modeBox.disabled = false; showFloatingToast('Could not save memory mode'); });
 					};
 				}
 				document.getElementById('wa-action-toggle-pin').onclick = function() {

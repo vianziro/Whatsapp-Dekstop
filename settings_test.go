@@ -241,43 +241,27 @@ func TestSaveDownloadedFileRejectsOversizedPayload(t *testing.T) {
 	}
 }
 
-// TestIdleMemoryReloadDefaultsOnAndPersists pins the three behaviours the
-// renderer-memory work depends on: the setting ships enabled (an opt-in default
-// would leave the ~2 GB renderer untouched for everyone who never opens
-// Settings), an existing settings.json without the key still gets the default
-// rather than silently reading as "off", and an explicit opt-out survives a
-// save/load round trip.
-func TestIdleMemoryReloadDefaultsOnAndPersists(t *testing.T) {
+func TestMemoryModeMigrationAndPersistence(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
-
-	if !getIdleMemoryReload() {
-		t.Fatal("idle memory reload must default to on")
-	}
-
-	// A settings.json written before the feature existed has no
-	// idle_memory_reload key; it must not be read as an opt-out.
-	path := getSettingsFilePath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(`{"theme":"dark","notifications_enabled":true}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if !getIdleMemoryReload() {
-		t.Fatal("a settings file without the key must fall back to on, not off")
-	}
-
-	if setIdleMemoryReload(false) {
-		t.Fatal("setIdleMemoryReload(false) must report the stored value")
-	}
 	if getIdleMemoryReload() {
-		t.Fatal("the opt-out must survive a reload from disk")
+		t.Fatal("new users must keep the renderer warm")
 	}
-	if !setIdleMemoryReload(true) || !getIdleMemoryReload() {
-		t.Fatal("the setting must round-trip back to on")
+	for raw, want := range map[string]string{`{}`: "balanced", `{"idle_memory_reload":true}`: "balanced", `{"idle_memory_reload":false}`: "performance"} {
+		if err := os.WriteFile(getSettingsFilePath(), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if memoryMode(loadSettings()) != want || getIdleMemoryReload() {
+			t.Fatal(raw)
+		}
 	}
+	for _, mode := range []string{"saver", "balanced", "performance"} {
+		if setMemoryMode(mode) != mode || memoryMode(loadSettings()) != mode || getIdleMemoryReload() != (mode == "saver") {
+			t.Fatal(mode)
+		}
+	}
+
 }
 
 // TestSanitizeDownloadFilenameMakesNamesWindowsSafe covers #68. The attachment

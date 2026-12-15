@@ -17,6 +17,17 @@ Version numbers are declared in exactly one place — `appVersion` in `updater.g
 
 ---
 
+## [1.6.9] - 2026-12-15
+
+### macOS chat loading
+
+- Light visuals follow battery power by default. Pause toolbar and download badge observers while hidden. Raise the macOS HTTP cache budget to 1 GiB. Show native process CPU and resident memory in Mac Settings.
+
+- Open native Mac Settings (Command-comma) and Recent Downloads (Command-J) independently of WhatsApp Web. Search per-account history, preview supported files and reveal downloads in Finder.
+
+- Keep chats loaded by default. Balanced and Performance respond to macOS memory pressure. Only Saver opts into guarded reloads after 15 minutes minimized or hidden.
+- Defer saved-file badges until sign-in, limit cached file checks and log approximate chat list readiness when diagnostics are enabled.
+
 ## [1.6.8] - 2026-12-14
 
 ### macOS stability and usability
